@@ -1,0 +1,183 @@
+package vless
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/gorilla/websocket"
+)
+
+func TestParseURI_BPBStyle(t *testing.T) {
+	uri := "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?encryption=none&security=tls&type=ws&host=edge.example.com&sni=edge.example.com&path=%2Fvl%2FsampleToken%3Fed%3D2560#BPB-Test"
+	cfg, err := ParseURI(uri)
+	if err != nil {
+		t.Fatalf("ParseURI failed: %v", err)
+	}
+	if cfg.Name != "BPB-Test" {
+		t.Errorf("Name = %q, want BPB-Test", cfg.Name)
+	}
+	if cfg.ServerHost != "198.51.100.10" || cfg.ServerPort != "443" {
+		t.Errorf("ServerAddr = %s, want 198.51.100.10:443", cfg.ServerAddr())
+	}
+	if cfg.Type != "ws" || cfg.Security != "tls" || cfg.Encryption != "none" {
+		t.Errorf("unexpected transport/security: type=%s sec=%s enc=%s", cfg.Type, cfg.Security, cfg.Encryption)
+	}
+	if cfg.Host != "edge.example.com" || cfg.SNI != "edge.example.com" {
+		t.Errorf("host/sni mismatch: host=%s sni=%s", cfg.Host, cfg.SNI)
+	}
+	if cfg.WSPath != "/vl/sampleToken" {
+		t.Errorf("WSPath = %q, want /vl/sampleToken", cfg.WSPath)
+	}
+	if cfg.MaxEarlyData != 2560 {
+		t.Errorf("MaxEarlyData = %d, want 2560", cfg.MaxEarlyData)
+	}
+}
+
+func TestVlessWSEarlyDataAndStandard(t *testing.T) {
+	upgrader := websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var early []byte
+		if proto := r.Header.Get("Sec-WebSocket-Protocol"); proto != "" {
+			decoded, err := base64.RawURLEncoding.DecodeString(proto)
+			if err != nil {
+				http.Error(w, "bad early data", http.StatusBadRequest)
+				return
+			}
+			early = decoded
+		}
+
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+
+		var buf bytes.Buffer
+		if len(early) > 0 {
+			buf.Write(early)
+		}
+
+		readMore := func() ([]byte, error) {
+			_, msg, err := ws.ReadMessage()
+			return msg, err
+		}
+
+		for buf.Len() < 24 {
+			msg, err := readMore()
+			if err != nil {
+				return
+			}
+			buf.Write(msg)
+		}
+
+		raw := buf.Bytes()
+		if raw[0] != 0x00 || raw[18] != 0x01 {
+			t.Errorf("invalid vless header: ver=%d cmd=%d", raw[0], raw[18])
+			return
+		}
+		addrType := raw[21]
+		headerEnd := 22
+		switch addrType {
+		case addrTypeDomain:
+			dlen := int(raw[22])
+			headerEnd = 23 + dlen
+		case addrTypeIPv4:
+			headerEnd = 26
+		case addrTypeIPv6:
+			headerEnd = 38
+		}
+		for buf.Len() < headerEnd {
+			msg, err := readMore()
+			if err != nil {
+				return
+			}
+			buf.Write(msg)
+			raw = buf.Bytes()
+		}
+
+		// Respond with VLESS response header + initial payload
+		resp := append([]byte{0x00, 0x00}, raw[headerEnd:]...)
+		if err := ws.WriteMessage(websocket.BinaryMessage, resp); err != nil {
+			return
+		}
+
+		// Echo any remaining WebSocket frames
+		for {
+			msg, err := readMore()
+			if err != nil {
+				return
+			}
+			if err := ws.WriteMessage(websocket.BinaryMessage, msg); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	host := u.Hostname()
+	port := u.Port()
+
+	for _, ed := range []string{"2560", "0"} {
+		t.Run("ed="+ed, func(t *testing.T) {
+			wsPath := url.QueryEscape("/vl/test?ed=" + ed)
+			uri := "vless://11111111-2222-3333-4444-555555555555@" + host + ":" + port +
+				"?encryption=none&security=tls&type=ws&host=example.com&sni=example.com&allowInsecure=1&path=" + wsPath + "#mock"
+
+			ob, err := New(uri)
+			if err != nil {
+				t.Fatalf("New failed: %v", err)
+			}
+			conn, err := ob.DialContext(context.Background(), "tcp", "example.com:80")
+			if err != nil {
+				t.Fatalf("DialContext failed: %v", err)
+			}
+			defer conn.Close()
+
+			// Send payload > 2560 bytes to exercise both early data and follow-up binary frames
+			payload := []byte(strings.Repeat("HELLO-VLESS-STREAM-", 200))
+			if _, err := conn.Write(payload); err != nil {
+				t.Fatalf("Write failed: %v", err)
+			}
+
+			got := make([]byte, len(payload))
+			if _, err := io.ReadFull(conn, got); err != nil {
+				t.Fatalf("ReadFull failed: %v", err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("echo mismatch: got %d bytes, want %d", len(got), len(payload))
+			}
+		})
+	}
+}
+
+func TestEncodeRequestHeader(t *testing.T) {
+	uuid, err := parseUUID("11111111-2222-3333-4444-555555555555")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr, err := encodeRequestHeader(uuid, cmdTCP, "example.com:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdr[0] != 0x00 || hdr[17] != 0x00 || hdr[18] != cmdTCP {
+		t.Fatalf("unexpected header prefix: %x", hdr[:19])
+	}
+	if binary.BigEndian.Uint16(hdr[19:21]) != 443 {
+		t.Fatalf("port mismatch: %d", binary.BigEndian.Uint16(hdr[19:21]))
+	}
+	if hdr[21] != addrTypeDomain || hdr[22] != 11 || string(hdr[23:]) != "example.com" {
+		t.Fatalf("domain encoding mismatch: %x", hdr[21:])
+	}
+}

@@ -1,0 +1,16 @@
+{
+  "proxyListen": "127.0.0.1:1080",
+  "httpsListen": "",
+  "pacListen": "127.0.0.1:1082",
+  "pacFile": "1080.pac.txt",
+  "dataFile": ".smart-pac-data.json",
+  "directTimeoutMs": 3000,
+  "proxyTimeoutMs": 4000,
+  "probeConcurrency": 3,
+  "pacDebounceMs": 2000,
+  "activeNode": "BPB-Example",
+  "nodes": [
+    "vless://00000000-0000-0000-0000-000000000000@198.51.100.10:443?encryption=none&security=tls&type=ws&host=edge.example.com&sni=edge.example.com&path=%2Fvl%2FexampleToken%3Fed%3D2560#BPB-Example",
+    "hysteria2://REPLACE_WITH_YOUR_PASSWORD@hy2.example.com:443?mport=20000-50000&sni=hy2.example.com#Hy2-Example"
+  ]
+}

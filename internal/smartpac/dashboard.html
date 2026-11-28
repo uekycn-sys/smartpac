@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart PAC 代理与自学习分流控制台</title>
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --border: #334155;
+    --text: #e2e8f0; --muted: #94a3b8;
+    --green: #22c55e; --blue: #3b82f6; --amber: #f59e0b; --red: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; line-height: 1.5;
+  }
+  .wrap { max-width: 1160px; margin: 0 auto; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  h2 { margin: 0 0 10px 0; font-size: 15px; font-weight: 600; color: var(--text); }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn {
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    padding: 7px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; text-decoration: none;
+  }
+  .btn:hover { border-color: #64748b; }
+  .btn-primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  .btn-danger { border-color: rgba(239,68,68,.5); color: #fca5a5; }
+  .btn-sm { padding: 4px 8px; font-size: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .label { color: var(--muted); font-size: 12px; }
+  .val { font-size: 28px; font-weight: 700; margin-top: 4px; }
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 20px; }
+  .node-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-top: 1px solid var(--border); }
+  .node-row:first-of-type { border-top: none; }
+  .node-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .add-bar { display: flex; gap: 8px; margin-top: 12px; }
+  input[type="text"], input[type="search"] {
+    flex: 1; min-width: 220px; padding: 8px 12px; border-radius: 6px;
+    border: 1px solid var(--border); background: #0f172a; color: var(--text); font-size: 13px;
+  }
+  .toolbar { display: flex; gap: 10px; margin-bottom: 12px; align-items: center; }
+  .table-wrap { background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  tr:last-child td { border-bottom: none; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .b-direct { background: rgba(34,197,94,.16); color: var(--green); }
+  .b-proxy { background: rgba(59,130,246,.16); color: var(--blue); }
+  .b-probing { background: rgba(245,158,11,.16); color: var(--amber); }
+  .b-lock { background: rgba(239,68,68,.16); color: var(--red); margin-left: 4px; }
+  .b-proto { background: rgba(148,163,184,.16); color: #cbd5e1; text-transform: uppercase; }
+  .row-actions { display: flex; gap: 6px; }
+  .muted { color: var(--muted); }
+  #toast { position: fixed; right: 20px; bottom: 20px; background: #020617; border: 1px solid var(--border); padding: 10px 14px; border-radius: 8px; font-size: 13px; display: none; z-index: 50; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Smart PAC 代理客户端与自学习分流控制台</h1>
+      <div class="sub" id="meta">加载中...</div>
+    </div>
+    <div class="actions">
+      <a class="btn" href="/1080.pac.txt" target="_blank">查看 1080.pac.txt</a>
+      <button class="btn btn-primary" onclick="rebuildPac()">一键重新编译 PAC</button>
+    </div>
+  </header>
+
+  <div class="panel">
+    <h2>出站代理节点 (Outbound Nodes)</h2>
+    <div id="nodesList" class="muted">加载中...</div>
+    <div class="add-bar">
+      <input id="newUri" type="text" placeholder="添加节点链接 (支持 vless://... 或 hysteria2://...)">
+      <button class="btn btn-primary" onclick="addNode()">添加节点</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="label">已毕业直连一级域名数</div><div class="val" id="sDirect">-</div></div>
+    <div class="card"><div class="label">已毕业代理一级域名数</div><div class="val" id="sProxy">-</div></div>
+    <div class="card"><div class="label">待探测队列长度</div><div class="val" id="sQueue">-</div></div>
+    <div class="card"><div class="label">今日落入 Learner 请求数</div><div class="val" id="sToday">-</div></div>
+  </div>
+
+  <div class="toolbar">
+    <input id="search" type="search" placeholder="搜索一级域名或状态 (DIRECT / PROXY / PROBING)..." oninput="renderTable()">
+    <span class="muted" id="rowCount"></span>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>一级域名</th>
+          <th>当前状态</th>
+          <th>直连耗时</th>
+          <th>代理耗时</th>
+          <th>上次复检时间</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+</div>
+<div id="toast"></div>
+<script>
+let currentState = null;
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => { el.style.display = 'none'; }, 2800);
+}
+
+function fmtMs(v) { return typeof v === 'number' ? v + ' ms' : '-'; }
+function fmtTime(v) {
+  if (!v) return '-';
+  const d = new Date(v);
+  return isNaN(d.getTime()) ? '-' : d.toLocaleString();
+}
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function api(url, body) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {})
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || '请求失败');
+  return data;
+}
+
+async function selectNode(name) {
+  try {
+    await api('/api/outbounds/select', { name });
+    showToast('已切换当前节点为 ' + name);
+    await refresh();
+  } catch (e) { showToast(e.message); }
+}
+
+async function testNode(name) {
+  try {
+    showToast('正在测试 ' + name + ' 连通性...');
+    const r = await api('/api/outbounds/test', { name });
+    showToast(name + ' 测试成功: ' + r.latencyMs + ' ms');
+    await refresh();
+  } catch (e) { showToast('测试失败: ' + e.message); await refresh(); }
+}
+
+async function addNode() {
+  const el = document.getElementById('newUri');
+  const uri = el.value.trim();
+  if (!uri) return;
+  try {
+    const r = await api('/api/outbounds/add', { uri });
+    el.value = '';
+    showToast('已添加节点: ' + r.node.name);
+    await refresh();
+  } catch (e) { showToast(e.message); }
+}
+
+async function removeNode(name) {
+  try {
+    await api('/api/outbounds/remove', { name });
+    showToast('已删除节点: ' + name);
+    await refresh();
+  } catch (e) { showToast(e.message); }
+}
+
+async function lockDomain(domain, route, locked = true) {
+  try {
+    await api('/api/lock', { domain, route, locked });
+    showToast(locked ? domain + ' 已锁定为 ' + route : domain + ' 已解除锁定');
+    await refresh();
+  } catch (e) { showToast(e.message); }
+}
+
+async function recheckDomain(domain) {
+  try {
+    await api('/api/recheck', { domain });
+    showToast(domain + ' 已加入复检队列');
+    await refresh();
+  } catch (e) { showToast(e.message); }
+}
+
+async function rebuildPac() {
+  try {
+    const r = await api('/api/rebuild', {});
+    showToast('PAC 编译完成 (' + r.pacBytes + ' bytes)');
+    await refresh();
+  } catch (e) { showToast(e.message); }
+}
+
+function renderNodes() {
+  const container = document.getElementById('nodesList');
+  const nodes = (currentState && currentState.outbounds) || [];
+  if (nodes.length === 0) {
+    container.innerHTML = '<div class="muted">暂无出站节点，请在下方添加 vless:// 或 hysteria2:// 链接。</div>';
+    return;
+  }
+  container.innerHTML = nodes.map(n => {
+    const activeBadge = n.active ? '<span class="badge b-direct">当前使用</span>' : '';
+    const lat = typeof n.lastLatencyMs === 'number'
+      ? '<span class="badge b-proxy">' + n.lastLatencyMs + ' ms</span>'
+      : (n.lastError ? '<span class="badge b-lock">' + esc(n.lastError) + '</span>' : '');
+    const switchBtn = n.active ? '' : '<button class="btn btn-sm btn-primary" onclick="selectNode(\'' + esc(n.name) + '\')">启用</button>';
+    return '<div class="node-row">' +
+      '<div class="node-meta">' +
+        '<strong>' + esc(n.name) + '</strong>' +
+        '<span class="badge b-proto">' + esc(n.protocol) + '</span>' +
+        '<span class="muted">' + esc(n.address) + '</span>' +
+        activeBadge + lat +
+      '</div>' +
+      '<div class="row-actions">' +
+        switchBtn +
+        '<button class="btn btn-sm" onclick="testNode(\'' + esc(n.name) + '\')">测速</button>' +
+        '<button class="btn btn-sm btn-danger" onclick="removeNode(\'' + esc(n.name) + '\')">删除</button>' +
+      '</div>' +
+    '</div>';
+  }).join('');
+}
+
+function renderTable() {
+  if (!currentState) return;
+  const q = document.getElementById('search').value.trim().toLowerCase();
+  const rows = currentState.domains.filter(item => {
+    if (!q) return true;
+    return item.domain.includes(q) || item.status.toLowerCase().includes(q) || (item.probeHost || '').includes(q);
+  });
+  document.getElementById('rowCount').textContent = '显示 ' + rows.length + ' / ' + currentState.domains.length + ' 条';
+  const tbody = document.getElementById('tbody');
+  if (rows.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="6" class="muted">暂无匹配的已学习 .com 域名</td></tr>';
+    return;
+  }
+  tbody.innerHTML = rows.map(item => {
+    const cls = item.status === 'DIRECT' ? 'b-direct' : (item.status === 'PROXY' ? 'b-proxy' : 'b-probing');
+    const lockTag = item.locked ? '<span class="badge b-lock">LOCK</span>' : '';
+    const unlockBtn = item.locked
+      ? '<button class="btn btn-sm" onclick="lockDomain(\'' + esc(item.domain) + '\', \'' + esc(item.route || 'PROXY') + '\', false)">解锁</button>'
+      : '';
+    return '<tr>' +
+      '<td><strong>' + esc(item.domain) + '</strong>' + (item.probeHost && item.probeHost !== item.domain ? ' <span class="muted">(' + esc(item.probeHost) + ')</span>' : '') + '</td>' +
+      '<td><span class="badge ' + cls + '">' + esc(item.status) + '</span>' + lockTag + '</td>' +
+      '<td>' + fmtMs(item.directMs) + '</td>' +
+      '<td>' + fmtMs(item.proxyMs) + '</td>' +
+      '<td>' + fmtTime(item.lastChecked) + '</td>' +
+      '<td><div class="row-actions">' +
+        '<button class="btn btn-sm" onclick="lockDomain(\'' + esc(item.domain) + '\', \'DIRECT\', true)">锁定 DIRECT</button>' +
+        '<button class="btn btn-sm" onclick="lockDomain(\'' + esc(item.domain) + '\', \'PROXY\', true)">锁定 PROXY</button>' +
+        unlockBtn +
+        '<button class="btn btn-sm" onclick="recheckDomain(\'' + esc(item.domain) + '\')">复检</button>' +
+      '</div></td>' +
+    '</tr>';
+  }).join('');
+}
+
+async function refresh() {
+  try {
+    const res = await fetch('/api/state');
+    currentState = await res.json();
+    document.getElementById('sDirect').textContent = currentState.summary.directCount;
+    document.getElementById('sProxy').textContent = currentState.summary.proxyCount;
+    document.getElementById('sQueue').textContent = currentState.summary.queueLength;
+    document.getElementById('sToday').textContent = currentState.summary.todayRequests;
+    const httpsInfo = currentState.config.https ? (' · HTTPS代理 ' + currentState.config.https) : '';
+    document.getElementById('meta').textContent =
+      'PAC/Learner ' + currentState.config.listen + ' · 本地代理(SOCKS5/HTTP/CONNECT) ' + currentState.config.upstream + httpsInfo +
+      ' · PAC 更新: ' + fmtTime(currentState.summary.pacUpdatedAt);
+    renderNodes();
+    renderTable();
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+refresh();
+setInterval(refresh, 4000);
+</script>
+</body>
+</html>

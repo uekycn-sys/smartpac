@@ -1,0 +1,856 @@
+package smartpac
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/uekycn-sys/smartpac/internal/config"
+	"github.com/uekycn-sys/smartpac/internal/inbound"
+	"github.com/uekycn-sys/smartpac/internal/inbound/httpproxy"
+	"github.com/uekycn-sys/smartpac/internal/inbound/mixed"
+	"github.com/uekycn-sys/smartpac/internal/outbound"
+)
+
+//go:embed dashboard.html
+var dashboardHTML []byte
+
+// StateSnapshot is returned by GET /api/state.
+type StateSnapshot struct {
+	Summary   StateSummary        `json:"summary"`
+	Config    StateConfig         `json:"config"`
+	Outbounds []outbound.NodeInfo `json:"outbounds"`
+	Domains   []DomainRow         `json:"domains"`
+}
+
+// StateSummary aggregates learned domain counts and queue size.
+type StateSummary struct {
+	DirectCount   int     `json:"directCount"`
+	ProxyCount    int     `json:"proxyCount"`
+	QueueLength   int     `json:"queueLength"`
+	TodayRequests int     `json:"todayRequests"`
+	PACUpdatedAt  *string `json:"pacUpdatedAt"`
+}
+
+// StateConfig exposes listen addresses for the dashboard.
+type StateConfig struct {
+	Listen   string `json:"listen"`
+	Upstream string `json:"upstream"`
+	HTTPS    string `json:"https,omitempty"`
+}
+
+// DomainRow represents a single .com domain record in GET /api/state.
+type DomainRow struct {
+	Domain       string  `json:"domain"`
+	ProbeHost    string  `json:"probeHost"`
+	Route        *string `json:"route"`
+	Status       string  `json:"status"`
+	DirectMs     *int64  `json:"directMs"`
+	ProxyMs      *int64  `json:"proxyMs"`
+	Locked       bool    `json:"locked"`
+	FailStreak   int     `json:"failStreak"`
+	PendingRoute *string `json:"pendingRoute"`
+	LastSeen     *string `json:"lastSeen"`
+	LastChecked  *string `json:"lastChecked"`
+}
+
+type probeJob struct {
+	root  string
+	force bool
+}
+
+// Service implements the self-learning Smart PAC proxy, dual-channel prober, PAC compiler, and Web Dashboard.
+type Service struct {
+	cfg      *config.Config
+	outbounds *outbound.Manager
+	pacOpts  PACOptions
+
+	mu          sync.Mutex
+	store       *Store
+	probeQueue  []probeJob
+	queuedSet   map[string]struct{}
+	activeSet   map[string]struct{}
+	pacTimer    *time.Timer
+	saveTimer   *time.Timer
+	stopped     bool
+	stopCh      chan struct{}
+	stopOnce    sync.Once
+	directDial  *net.Dialer
+	proxyHandlr *httpproxy.Handler
+	mixedSrv    *mixed.Server
+}
+
+// NewService constructs a Smart PAC Service.
+func NewService(cfg *config.Config, mgr *outbound.Manager) *Service {
+	upHost, upPort := config.SplitHostPortOrDefault(cfg.ProxyListen, "127.0.0.1", "1080")
+	lnHost, lnPort := config.SplitHostPortOrDefault(cfg.PACListen, "127.0.0.1", "1082")
+
+	s := &Service{
+		cfg:       cfg,
+		outbounds: mgr,
+		pacOpts: PACOptions{
+			UpstreamHost: upHost,
+			UpstreamPort: upPort,
+			ListenHost:   lnHost,
+			ListenPort:   lnPort,
+		},
+		store:      LoadStore(cfg.DataFile),
+		queuedSet:  make(map[string]struct{}),
+		activeSet:  make(map[string]struct{}),
+		stopCh:     make(chan struct{}),
+		directDial: &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second},
+	}
+
+	var auth *httpproxy.Auth
+	if cfg.AuthUsername != "" || cfg.AuthPassword != "" {
+		auth = &httpproxy.Auth{Username: cfg.AuthUsername, Password: cfg.AuthPassword}
+	}
+	s.proxyHandlr = httpproxy.NewHandler(s.DialRouting, auth)
+	s.mixedSrv = mixed.New(cfg.PACListen, s.DialRouting, cfg.AuthUsername, cfg.AuthPassword, s)
+	return s
+}
+
+func (s *Service) Name() string       { return "smart-pac" }
+func (s *Service) Protocol() string   { return "pac+http+socks5" }
+func (s *Service) ListenAddr() string { return s.mixedSrv.ListenAddr() }
+
+// DialRouting records the visit, updates/schedules probing, and dials DIRECT or via the active Outbound.
+func (s *Service) DialRouting(ctx context.Context, network, address string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	exitType := s.HandleProxyVisit(host)
+	if exitType == "DIRECT" {
+		return s.directDial.DialContext(ctx, network, address)
+	}
+	if s.outbounds == nil {
+		return s.directDial.DialContext(ctx, network, address)
+	}
+	return s.outbounds.DialContext(ctx, network, address)
+}
+
+// Start initializes the PAC file if missing, starts periodic rechecks, and runs the PAC HTTP+Proxy listener.
+func (s *Service) Start(ctx context.Context) error {
+	if _, err := os.Stat(s.cfg.PACFile); errors.Is(err, os.ErrNotExist) {
+		_, _ = s.RebuildPACNow()
+	}
+
+	s.RunPeriodicRecheckScan()
+	go s.recheckLoop()
+
+	return s.mixedSrv.Start(ctx)
+}
+
+// Close gracefully stops timers, background scans, and the HTTP/Proxy server.
+func (s *Service) Close() error {
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+	})
+
+	s.mu.Lock()
+	s.stopped = true
+	if s.pacTimer != nil {
+		s.pacTimer.Stop()
+		s.pacTimer = nil
+	}
+	if s.saveTimer != nil {
+		s.saveTimer.Stop()
+		s.saveTimer = nil
+	}
+	_ = s.saveStoreSyncLocked()
+	s.mu.Unlock()
+
+	s.proxyHandlr.Close()
+	return s.mixedSrv.Close()
+}
+
+func (s *Service) recheckLoop() {
+	interval := time.Duration(s.cfg.RecheckScanIntervalHours) * time.Hour
+	if interval <= 0 {
+		interval = 6 * time.Hour
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			s.RunPeriodicRecheckScan()
+		}
+	}
+}
+
+// ServeHTTP handles both proxy requests (CONNECT / absolute HTTP URLs) and PAC/Dashboard HTTP routes.
+func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect || r.URL.IsAbs() {
+		s.proxyHandlr.ServeHTTP(w, r)
+		return
+	}
+
+	switch r.URL.Path {
+	case "/1080.pac.txt", "/pac":
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleGetPAC(w)
+	case "/", "/index.html":
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		_, _ = w.Write(dashboardHTML)
+	case "/api/state":
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.GetStateSnapshot())
+	case "/api/lock":
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleAPILock(w, r)
+	case "/api/recheck":
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleAPIRecheck(w, r)
+	case "/api/rebuild":
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleAPIRebuild(w)
+	case "/api/outbounds":
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var list []outbound.NodeInfo
+		if s.outbounds != nil {
+			list = s.outbounds.List()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"outbounds": list})
+	case "/api/outbounds/select":
+		s.handleAPIOutboundSelect(w, r)
+	case "/api/outbounds/test":
+		s.handleAPIOutboundTest(w, r)
+	case "/api/outbounds/add":
+		s.handleAPIOutboundAdd(w, r)
+	case "/api/outbounds/remove":
+		s.handleAPIOutboundRemove(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *Service) handleGetPAC(w http.ResponseWriter) {
+	pacBytes, err := os.ReadFile(s.cfg.PACFile)
+	if err != nil {
+		text, rerr := s.RebuildPACNow()
+		if rerr != nil {
+			s.mu.Lock()
+			text = BuildPACContent(s.store, s.pacOpts)
+			s.mu.Unlock()
+		}
+		pacBytes = []byte(text)
+	}
+	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	_, _ = w.Write(pacBytes)
+}
+
+func (s *Service) handleAPILock(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Domain string `json:"domain"`
+		Route  string `json:"route"`
+		Locked *bool  `json:"locked"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	root := GetRootDomain(body.Domain)
+	if root == "" || !strings.HasSuffix(root, ".com") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "仅支持锁定 .com 一级域名"})
+		return
+	}
+	if _, isSeed := seedDirectComSet[root]; isSeed {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "内置底线种子域名不可覆盖"})
+		return
+	}
+	if body.Route != "DIRECT" && body.Route != "PROXY" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "route 必须为 DIRECT 或 PROXY"})
+		return
+	}
+	locked := true
+	if body.Locked != nil {
+		locked = *body.Locked
+	}
+
+	s.mu.Lock()
+	existing := s.store.Domains[root]
+	if existing == nil {
+		probeHost := NormalizeHost(body.Domain)
+		if probeHost == "" {
+			probeHost = root
+		}
+		existing = &DomainEntry{
+			ProbeHost: probeHost,
+			LastSeen:  strPtr(time.Now().UTC().Format(time.RFC3339)),
+		}
+		s.store.Domains[root] = existing
+	}
+	existing.Route = strPtr(body.Route)
+	existing.Locked = locked
+	existing.PendingRoute = nil
+	_ = s.saveStoreSyncLocked()
+	s.schedulePACRebuildLocked()
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "domain": root, "entry": existing})
+}
+
+func (s *Service) handleAPIRecheck(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Domain string `json:"domain"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	root := GetRootDomain(body.Domain)
+	if _, isSeed := seedDirectComSet[root]; root == "" || !strings.HasSuffix(root, ".com") || isSeed {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "仅支持对非种子 .com 一级域名触发复检"})
+		return
+	}
+
+	s.mu.Lock()
+	if s.store.Domains[root] == nil {
+		probeHost := NormalizeHost(body.Domain)
+		if probeHost == "" {
+			probeHost = root
+		}
+		s.store.Domains[root] = &DomainEntry{
+			ProbeHost: probeHost,
+			LastSeen:  strPtr(time.Now().UTC().Format(time.RFC3339)),
+		}
+		_ = s.saveStoreSyncLocked()
+	}
+	queued := s.enqueueProbeLocked(root, true)
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "domain": root, "queued": queued})
+}
+
+func (s *Service) handleAPIRebuild(w http.ResponseWriter) {
+	pacText, err := s.RebuildPACNow()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.mu.Lock()
+	updatedAt := s.store.PACUpdatedAt
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"pacBytes":  len(pacText),
+		"updatedAt": updatedAt,
+	})
+}
+
+func (s *Service) handleAPIOutboundSelect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || s.outbounds == nil {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.outbounds.Select(body.Name); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Service) handleAPIOutboundTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || s.outbounds == nil {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Name   string `json:"name"`
+		Target string `json:"target"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	ms, err := s.outbounds.TestLatency(ctx, body.Name, body.Target)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "latencyMs": ms})
+}
+
+func (s *Service) handleAPIOutboundAdd(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || s.outbounds == nil {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		URI string `json:"uri"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	info, err := s.outbounds.AddURI(body.URI)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node": info})
+}
+
+func (s *Service) handleAPIOutboundRemove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || s.outbounds == nil {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.outbounds.Remove(body.Name); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// HandleProxyVisit classifies rawHost, updates counters/learners, and returns DIRECT or UPSTREAM.
+func (s *Service) HandleProxyVisit(rawHost string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	today := localDateKey(time.Now())
+	if s.store.Stats.TodayDate != today {
+		s.store.Stats.TodayDate = today
+		s.store.Stats.TodayRequests = 0
+	}
+	s.store.Stats.TodayRequests++
+
+	info := ClassifyHost(rawHost)
+	if info.Category != "LEARNABLE_COM" {
+		s.scheduleStoreSaveLocked()
+		return info.Exit
+	}
+
+	root := info.Root
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	entry := s.store.Domains[root]
+	if entry == nil {
+		entry = &DomainEntry{
+			ProbeHost: info.Host,
+			LastSeen:  strPtr(nowISO),
+		}
+		s.store.Domains[root] = entry
+		s.scheduleStoreSaveLocked()
+		s.enqueueProbeLocked(root, false)
+		return "UPSTREAM"
+	}
+
+	entry.LastSeen = strPtr(nowISO)
+	if entry.ProbeHost == "" || (entry.ProbeHost == root && info.Host != root) {
+		entry.ProbeHost = info.Host
+	}
+	s.scheduleStoreSaveLocked()
+
+	if entry.Route == nil || *entry.Route == "" {
+		s.enqueueProbeLocked(root, false)
+		return "UPSTREAM"
+	}
+	if *entry.Route == "DIRECT" {
+		return "DIRECT"
+	}
+	return "UPSTREAM"
+}
+
+// RebuildPACNow compiles the PAC file immediately and persists pacUpdatedAt.
+func (s *Service) RebuildPACNow() (string, error) {
+	s.mu.Lock()
+	if s.pacTimer != nil {
+		s.pacTimer.Stop()
+		s.pacTimer = nil
+	}
+	pacText := BuildPACContent(s.store, s.pacOpts)
+	if err := AtomicWriteFile(s.cfg.PACFile, []byte(pacText)); err != nil {
+		s.mu.Unlock()
+		return "", err
+	}
+	s.store.PACUpdatedAt = strPtr(time.Now().UTC().Format(time.RFC3339))
+	err := s.saveStoreSyncLocked()
+	s.mu.Unlock()
+	return pacText, err
+}
+
+func (s *Service) schedulePACRebuildLocked() {
+	if s.stopped {
+		return
+	}
+	if s.pacTimer != nil {
+		s.pacTimer.Stop()
+	}
+	d := time.Duration(s.cfg.PACDebounceMs) * time.Millisecond
+	s.pacTimer = time.AfterFunc(d, func() {
+		_, _ = s.RebuildPACNow()
+	})
+}
+
+func (s *Service) saveStoreSyncLocked() error {
+	if s.stopped {
+		return nil
+	}
+	data, err := json.MarshalIndent(s.store, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return AtomicWriteFile(s.cfg.DataFile, data)
+}
+
+func (s *Service) scheduleStoreSaveLocked() {
+	if s.stopped || s.saveTimer != nil {
+		return
+	}
+	s.saveTimer = time.AfterFunc(300*time.Millisecond, func() {
+		s.mu.Lock()
+		s.saveTimer = nil
+		_ = s.saveStoreSyncLocked()
+		s.mu.Unlock()
+	})
+}
+
+func (s *Service) enqueueProbeLocked(rootDomain string, force bool) bool {
+	root := GetRootDomain(rootDomain)
+	if _, isSeed := seedDirectComSet[root]; root == "" || !strings.HasSuffix(root, ".com") || isSeed {
+		return false
+	}
+	if _, ok := s.queuedSet[root]; ok {
+		return false
+	}
+	if _, ok := s.activeSet[root]; ok {
+		return false
+	}
+	if entry := s.store.Domains[root]; !force && entry != nil && entry.Locked {
+		return false
+	}
+	s.queuedSet[root] = struct{}{}
+	s.probeQueue = append(s.probeQueue, probeJob{root: root, force: force})
+	s.pumpProbeQueueLocked()
+	return true
+}
+
+func (s *Service) pumpProbeQueueLocked() {
+	for len(s.activeSet) < s.cfg.ProbeConcurrency && len(s.probeQueue) > 0 {
+		job := s.probeQueue[0]
+		s.probeQueue = s.probeQueue[1:]
+		delete(s.queuedSet, job.root)
+		s.activeSet[job.root] = struct{}{}
+
+		go func(j probeJob) {
+			defer func() {
+				s.mu.Lock()
+				delete(s.activeSet, j.root)
+				s.pumpProbeQueueLocked()
+				s.mu.Unlock()
+			}()
+			s.processProbeJob(j)
+		}(job)
+	}
+}
+
+func (s *Service) processProbeJob(job probeJob) {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	existing := s.store.Domains[job.root]
+	if existing == nil {
+		existing = &DomainEntry{
+			ProbeHost: job.root,
+			LastSeen:  strPtr(time.Now().UTC().Format(time.RFC3339)),
+		}
+	}
+	if !job.force && existing.Locked {
+		s.mu.Unlock()
+		return
+	}
+	targetHost := existing.ProbeHost
+	if targetHost == "" {
+		targetHost = job.root
+	}
+	s.mu.Unlock()
+
+	var dialProxy inbound.DialFunc
+	if s.outbounds != nil {
+		dialProxy = s.outbounds.DialContext
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-s.stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	defer cancel()
+
+	directRes, proxyRes := RunDualChannelProbe(
+		ctx,
+		dialProxy,
+		targetHost,
+		job.root,
+		time.Duration(s.cfg.DirectTimeoutMs)*time.Millisecond,
+		time.Duration(s.cfg.ProxyTimeoutMs)*time.Millisecond,
+	)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return
+	}
+	current := s.store.Domains[job.root]
+	if current == nil {
+		current = existing
+	}
+	verdict := EvaluateRoute(current, directRes, proxyRes)
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+
+	keepLocked := current.Locked
+	nextRoute := verdict.Route
+	nextPending := verdict.PendingRoute
+	if keepLocked && current.Route != nil {
+		nextRoute = *current.Route
+		nextPending = nil
+	}
+	probeHost := current.ProbeHost
+	if probeHost == "" {
+		probeHost = job.root
+	}
+	lastSeen := current.LastSeen
+	if lastSeen == nil {
+		lastSeen = strPtr(nowISO)
+	}
+
+	s.store.Domains[job.root] = &DomainEntry{
+		ProbeHost:    probeHost,
+		Route:        strPtr(nextRoute),
+		DirectMs:     verdict.DirectMs,
+		ProxyMs:      verdict.ProxyMs,
+		Locked:       keepLocked,
+		FailStreak:   verdict.FailStreak,
+		PendingRoute: nextPending,
+		LastSeen:     lastSeen,
+		LastChecked:  strPtr(nowISO),
+	}
+	_ = s.saveStoreSyncLocked()
+	if !keepLocked && verdict.Changed {
+		s.schedulePACRebuildLocked()
+	}
+}
+
+// RunPeriodicRecheckScan schedules stale or previously failed domains for re-probing.
+func (s *Service) RunPeriodicRecheckScan() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	normalAge := time.Duration(s.cfg.RecheckNormalAgeDays) * 24 * time.Hour
+	failedAge := time.Duration(s.cfg.RecheckFailedAgeHours) * time.Hour
+
+	type candidate struct {
+		domain string
+		age    time.Duration
+	}
+	var candidates []candidate
+
+	for domain, entry := range s.store.Domains {
+		if entry == nil || entry.Locked {
+			continue
+		}
+		if _, ok := s.queuedSet[domain]; ok {
+			continue
+		}
+		if _, ok := s.activeSet[domain]; ok {
+			continue
+		}
+		var age time.Duration
+		if entry.LastChecked != nil && *entry.LastChecked != "" {
+			if parsed, err := time.Parse(time.RFC3339, *entry.LastChecked); err == nil {
+				age = now.Sub(parsed)
+			} else {
+				age = 1000 * 24 * time.Hour
+			}
+		} else {
+			age = 1000 * 24 * time.Hour
+		}
+
+		needMissing := entry.Route == nil || *entry.Route == "" || entry.LastChecked == nil
+		needFail := entry.FailStreak > 0 && age > failedAge
+		needAge := age > normalAge
+		if needMissing || needFail || needAge {
+			candidates = append(candidates, candidate{domain: domain, age: age})
+		}
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].age > candidates[j].age
+	})
+	if len(candidates) > s.cfg.RecheckBatchLimit {
+		candidates = candidates[:s.cfg.RecheckBatchLimit]
+	}
+
+	interval := time.Duration(s.cfg.RecheckEnqueueIntervalMs) * time.Millisecond
+	for idx, item := range candidates {
+		domain := item.domain
+		delay := time.Duration(idx) * interval
+		time.AfterFunc(delay, func() {
+			s.mu.Lock()
+			if !s.stopped {
+				s.enqueueProbeLocked(domain, false)
+			}
+			s.mu.Unlock()
+		})
+	}
+	return len(candidates)
+}
+
+// GetStateSnapshot returns the dashboard state snapshot.
+func (s *Service) GetStateSnapshot() StateSnapshot {
+	s.mu.Lock()
+	domains := make([]string, 0, len(s.store.Domains))
+	for d := range s.store.Domains {
+		domains = append(domains, d)
+	}
+	sort.Strings(domains)
+
+	rows := make([]DomainRow, 0, len(domains))
+	directCount := 0
+	proxyCount := 0
+	for _, domain := range domains {
+		e := s.store.Domains[domain]
+		_, isActive := s.activeSet[domain]
+		_, isQueued := s.queuedSet[domain]
+		isProbing := isActive || isQueued
+
+		status := "PROBING"
+		if e.Route != nil && *e.Route != "" {
+			if isProbing && !e.Locked {
+				status = "PROBING"
+			} else {
+				status = *e.Route
+			}
+			if *e.Route == "DIRECT" {
+				directCount++
+			} else if *e.Route == "PROXY" {
+				proxyCount++
+			}
+		}
+
+		probeHost := e.ProbeHost
+		if probeHost == "" {
+			probeHost = domain
+		}
+		rows = append(rows, DomainRow{
+			Domain:       domain,
+			ProbeHost:    probeHost,
+			Route:        e.Route,
+			Status:       status,
+			DirectMs:     e.DirectMs,
+			ProxyMs:      e.ProxyMs,
+			Locked:       e.Locked,
+			FailStreak:   e.FailStreak,
+			PendingRoute: e.PendingRoute,
+			LastSeen:     e.LastSeen,
+			LastChecked:  e.LastChecked,
+		})
+	}
+
+	today := localDateKey(time.Now())
+	todayRequests := 0
+	if s.store.Stats.TodayDate == today {
+		todayRequests = s.store.Stats.TodayRequests
+	}
+	queueLen := len(s.probeQueue) + len(s.activeSet)
+	pacUpdatedAt := s.store.PACUpdatedAt
+	s.mu.Unlock()
+
+	var nodes []outbound.NodeInfo
+	if s.outbounds != nil {
+		nodes = s.outbounds.List()
+	}
+
+	return StateSnapshot{
+		Summary: StateSummary{
+			DirectCount:   directCount,
+			ProxyCount:    proxyCount,
+			QueueLength:   queueLen,
+			TodayRequests: todayRequests,
+			PACUpdatedAt:  pacUpdatedAt,
+		},
+		Config: StateConfig{
+			Listen:   s.cfg.PACListen,
+			Upstream: s.cfg.ProxyListen,
+			HTTPS:    s.cfg.HTTPSListen,
+		},
+		Outbounds: nodes,
+		Domains:   rows,
+	}
+}
+
+func readJSONBody(r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(nil, r.Body, 64*1024)
+	defer r.Body.Close()
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, statusCode int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(payload)
+}

@@ -1,0 +1,21 @@
+# Local config containing real proxy credentials / URIs
+config.json
+
+# Generated PAC and state files
+*.pac.txt
+.smart-pac-data.json
+*.tmp
+
+# Build outputs
+/dist/
+/smartpac
+/smartpac.exe
+*.exe
+*.out
+*.test
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

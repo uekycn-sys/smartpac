@@ -1,0 +1,65 @@
+package inbound
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net"
+	"sync"
+)
+
+// DialFunc dials a destination address through either an Outbound or Smart PAC router.
+type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
+// Inbound represents a local proxy listener (e.g., mixed SOCKS5+HTTP, HTTPS TLS proxy, Smart PAC learner).
+type Inbound interface {
+	Name() string
+	Protocol() string
+	ListenAddr() string
+	Start(ctx context.Context) error
+	Close() error
+}
+
+// PeekConn wraps a net.Conn with a buffered reader so protocol sniffers can peek bytes without losing data.
+type PeekConn struct {
+	net.Conn
+	Reader *bufio.Reader
+}
+
+// NewPeekConn wraps conn in a PeekConn with a 4 KiB read buffer.
+func NewPeekConn(conn net.Conn) *PeekConn {
+	return &PeekConn{
+		Conn:   conn,
+		Reader: bufio.NewReaderSize(conn, 4096),
+	}
+}
+
+func (c *PeekConn) Read(p []byte) (int, error) {
+	return c.Reader.Read(p)
+}
+
+type closeWriter interface {
+	CloseWrite() error
+}
+
+// Relay copies bytes bidirectionally between a and b until both directions complete or error.
+func Relay(a, b net.Conn) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	copyDir := func(dst, src net.Conn) {
+		defer wg.Done()
+		_, _ = io.Copy(dst, src)
+		if cw, ok := dst.(closeWriter); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = dst.Close()
+		}
+	}
+
+	go copyDir(a, b)
+	go copyDir(b, a)
+	wg.Wait()
+	_ = a.Close()
+	_ = b.Close()
+}
