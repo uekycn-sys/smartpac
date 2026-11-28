@@ -106,6 +106,12 @@ func TestBuildPACContentAndServiceAPI(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /1180.pac.txt status = %d", rec.Code)
 	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Errorf("GET /1180.pac.txt Content-Type = %q, want text/plain", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); cd != "inline" {
+		t.Errorf("GET /1180.pac.txt Content-Disposition = %q, want inline", cd)
+	}
 	pacBody := rec.Body.String()
 	for _, needle := range []string{
 		`var UPSTREAM = "SOCKS5 127.0.0.1:1180;`,

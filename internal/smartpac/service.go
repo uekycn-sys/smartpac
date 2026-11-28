@@ -271,7 +271,8 @@ func (s *Service) handleGetPAC(w http.ResponseWriter) {
 		}
 		pacBytes = []byte(text)
 	}
-	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", "inline")
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	_, _ = w.Write(pacBytes)
 }
