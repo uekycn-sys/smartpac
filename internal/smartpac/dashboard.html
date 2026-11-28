@@ -34,6 +34,12 @@
   .label { color: var(--muted); font-size: 12px; }
   .val { font-size: 28px; font-weight: 700; margin-top: 4px; }
   .panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 20px; }
+  .panel-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+  .panel-head h2 { margin: 0; }
+  .cf-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 13px; }
+  .cf-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; margin-top: 8px; }
+  .cf-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: #0f172a; font-size: 12px; }
+  .cf-item.active { border-color: var(--green); }
   .node-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-top: 1px solid var(--border); }
   .node-row:first-of-type { border-top: none; }
   .node-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -73,12 +79,31 @@
   </header>
 
   <div class="panel">
-    <h2>出站代理节点 (Outbound Nodes)</h2>
+    <div class="panel-head">
+      <h2>出站代理节点 (Outbound Nodes)</h2>
+      <div class="node-meta">
+        <span class="muted">当前出口 IP:</span>
+        <span id="exitIpBadge" class="badge b-proto">检测中...</span>
+        <button class="btn btn-sm" onclick="refreshExitIP(true)">刷新出口 IP</button>
+      </div>
+    </div>
     <div id="nodesList" class="muted">加载中...</div>
     <div class="add-bar">
       <input id="newUri" type="text" placeholder="添加节点链接 (支持 vless://... 或 hysteria2://...)">
       <button class="btn btn-primary" onclick="addNode()">添加节点</button>
     </div>
+  </div>
+
+  <div class="panel" id="cfPanel">
+    <div class="panel-head">
+      <h2>Cloudflare 优选 IP (自动接入 CF 域名节点)</h2>
+      <div class="row-actions">
+        <button class="btn btn-sm btn-primary" id="cfScanBtn" onclick="scanCFIP()">立即优选测速</button>
+        <button class="btn btn-sm" onclick="selectCFIP('')">恢复自动优选</button>
+      </div>
+    </div>
+    <div id="cfSummary" class="cf-summary muted">加载中...</div>
+    <div id="cfCandidates" class="cf-list"></div>
   </div>
 
   <div class="grid">
@@ -112,13 +137,15 @@
 <div id="toast"></div>
 <script>
 let currentState = null;
+let refreshTimer = null;
+let exitIpChecking = false;
 
 function showToast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.style.display = 'block';
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => { el.style.display = 'none'; }, 2800);
+  showToast._t = setTimeout(() => { el.style.display = 'none'; }, 3200);
 }
 
 function fmtMs(v) { return typeof v === 'number' ? v + ' ms' : '-'; }
@@ -142,11 +169,51 @@ async function api(url, body) {
   return data;
 }
 
+async function refreshExitIP(manual = false) {
+  if (exitIpChecking) return;
+  exitIpChecking = true;
+  const badge = document.getElementById('exitIpBadge');
+  badge.className = 'badge b-probing';
+  badge.textContent = '检测中...';
+  try {
+    const res = await fetch('/api/outbound/exit-ip');
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '检测失败');
+    badge.className = 'badge b-direct';
+    badge.textContent = data.ip + ' (' + data.node + ', ' + data.latencyMs + ' ms)';
+    if (manual) showToast('当前出口 IP: ' + data.ip);
+  } catch (e) {
+    badge.className = 'badge b-lock';
+    badge.textContent = '检测失败: ' + e.message;
+  } finally {
+    exitIpChecking = false;
+  }
+}
+
 async function selectNode(name) {
   try {
-    await api('/api/outbounds/select', { name });
-    showToast('已切换当前节点为 ' + name);
+    const r = await api('/api/outbounds/select', { name });
+    const closedMsg = r.closedConns > 0 ? '，已断开 ' + r.closedConns + ' 个旧连接' : '';
+    showToast('已切换当前节点为 ' + name + closedMsg);
     await refresh();
+    refreshExitIP(false);
+  } catch (e) { showToast(e.message); }
+}
+
+async function scanCFIP() {
+  try {
+    await api('/api/cfip/scan', {});
+    showToast('已启动 Cloudflare 优选 IP 测速...');
+    await refresh();
+  } catch (e) { showToast(e.message); }
+}
+
+async function selectCFIP(ip) {
+  try {
+    const r = await api('/api/cfip/select', { ip });
+    showToast(ip ? '已切换优选 IP 为 ' + ip : '已恢复自动优选 IP');
+    await refresh();
+    if (r.closedConns > 0) refreshExitIP(false);
   } catch (e) { showToast(e.message); }
 }
 
@@ -216,18 +283,72 @@ function renderNodes() {
       ? '<span class="badge b-proxy">' + n.lastLatencyMs + ' ms</span>'
       : (n.lastError ? '<span class="badge b-lock">' + esc(n.lastError) + '</span>' : '');
     const switchBtn = n.active ? '' : '<button class="btn btn-sm btn-primary" onclick="selectNode(\'' + esc(n.name) + '\')">启用</button>';
+    const cfBadge = n.cfOptimized
+      ? (n.dialAddress && n.dialAddress !== n.address
+        ? '<span class="badge b-proxy">CF优选 -> ' + esc(n.dialAddress) + '</span>'
+        : '<span class="badge b-probing">CF待优选</span>')
+      : '';
     return '<div class="node-row">' +
       '<div class="node-meta">' +
         '<strong>' + esc(n.name) + '</strong>' +
         '<span class="badge b-proto">' + esc(n.protocol) + '</span>' +
         '<span class="muted">' + esc(n.address) + '</span>' +
-        activeBadge + lat +
+        cfBadge + activeBadge + lat +
       '</div>' +
       '<div class="row-actions">' +
         switchBtn +
         '<button class="btn btn-sm" onclick="testNode(\'' + esc(n.name) + '\')">测速</button>' +
         '<button class="btn btn-sm btn-danger" onclick="removeNode(\'' + esc(n.name) + '\')">删除</button>' +
       '</div>' +
+    '</div>';
+  }).join('');
+}
+
+function renderCFIP() {
+  const cf = currentState && currentState.cfip;
+  const summaryEl = document.getElementById('cfSummary');
+  const listEl = document.getElementById('cfCandidates');
+  const scanBtn = document.getElementById('cfScanBtn');
+  if (!cf || !cf.enabled) {
+    summaryEl.innerHTML = '<span class="badge b-proto">未启用</span>';
+    listEl.innerHTML = '';
+    if (scanBtn) scanBtn.disabled = true;
+    return;
+  }
+  if (scanBtn) {
+    scanBtn.disabled = !!cf.scanning;
+    scanBtn.textContent = cf.scanning ? '优选测速中...' : '立即优选测速';
+  }
+  const statusBadge = cf.scanning
+    ? '<span class="badge b-probing">正在优选测速</span>'
+    : (cf.currentIP ? '<span class="badge b-direct">已就绪</span>' : '<span class="badge b-lock">暂无可用 IP</span>');
+  const curText = cf.currentIP
+    ? '当前优选 IP: <strong>' + esc(cf.currentIP) + '</strong>' +
+      (cf.currentColo ? ' <span class="badge b-proto">' + esc(cf.currentColo) + '</span>' : '') +
+      (typeof cf.currentLatencyMs === 'number' ? ' <span class="badge b-proxy">' + cf.currentLatencyMs + ' ms</span>' : '') +
+      (cf.manualOverride ? ' <span class="badge b-probing">手动指定</span>' : '')
+    : '等待首次优选结果...';
+  const errText = cf.lastError ? ' <span class="badge b-lock">' + esc(cf.lastError) + '</span>' : '';
+  const timeText = cf.lastUpdated ? ' <span class="muted">· 更新: ' + fmtTime(cf.lastUpdated) + ' (采样 ' + (cf.testedCount || 0) + ' IP)</span>' : '';
+  summaryEl.innerHTML = statusBadge + '<span>' + curText + '</span>' + errText + timeText;
+
+  const cands = cf.candidates || [];
+  if (cands.length === 0) {
+    listEl.innerHTML = '';
+    return;
+  }
+  listEl.innerHTML = cands.map(c => {
+    const isCur = c.ip === cf.currentIP;
+    const lossPct = Math.round((c.lossRate || 0) * 100);
+    return '<div class="cf-item' + (isCur ? ' active' : '') + '">' +
+      '<div>' +
+        '<strong>' + esc(c.ip) + '</strong> ' +
+        (c.colo ? '<span class="badge b-proto">' + esc(c.colo) + '</span> ' : '') +
+        '<span class="muted">' + c.latencyMs + ' ms · 丢包 ' + lossPct + '%</span>' +
+      '</div>' +
+      (isCur
+        ? '<span class="badge b-direct">使用中</span>'
+        : '<button class="btn btn-sm" onclick="selectCFIP(\'' + esc(c.ip) + '\')">切换</button>') +
     '</div>';
   }).join('');
 }
@@ -280,14 +401,21 @@ async function refresh() {
       'PAC/Learner ' + currentState.config.listen + ' · 本地代理(SOCKS5/HTTP/CONNECT) ' + currentState.config.upstream + httpsInfo +
       ' · PAC 更新: ' + fmtTime(currentState.summary.pacUpdatedAt);
     renderNodes();
+    renderCFIP();
     renderTable();
+
+    const interval = (currentState.cfip && currentState.cfip.scanning) ? 1500 : 4000;
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(refresh, interval);
   } catch (e) {
     console.error(e);
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(refresh, 4000);
   }
 }
 
 refresh();
-setInterval(refresh, 4000);
+refreshExitIP(false);
 </script>
 </body>
 </html>

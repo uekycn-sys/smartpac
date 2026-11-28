@@ -25,6 +25,7 @@ type Config struct {
 	MaxEarlyData int
 	ALPN         []string
 	Insecure     bool
+	CFOptimize   string // "auto", "on", or "off"
 }
 
 // ServerAddr returns host:port for dialing the VLESS server directly.
@@ -120,6 +121,14 @@ func ParseURI(rawURI string) (*Config, error) {
 	}
 	insecure := insecureVal == "1" || insecureVal == "true"
 
+	cfOpt := "auto"
+	switch strings.ToLower(strings.TrimSpace(q.Get("cfip"))) {
+	case "1", "true", "on":
+		cfOpt = "on"
+	case "0", "false", "off":
+		cfOpt = "off"
+	}
+
 	name := strings.TrimSpace(u.Fragment)
 	if name == "" {
 		name = fmt.Sprintf("vless-%s:%s", host, port)
@@ -140,6 +149,7 @@ func ParseURI(rawURI string) (*Config, error) {
 		MaxEarlyData: maxED,
 		ALPN:         alpn,
 		Insecure:     insecure,
+		CFOptimize:   cfOpt,
 	}, nil
 }
 
@@ -183,4 +193,24 @@ func extractEarlyData(rawPath string) (string, int) {
 		clean = "/"
 	}
 	return clean, ed
+}
+
+// ExtractCFTestHost finds the first WS+TLS VLESS node's domain (SNI or Host) suitable for Cloudflare IP probing.
+func ExtractCFTestHost(uris []string) string {
+	for _, raw := range uris {
+		cfg, err := ParseURI(raw)
+		if err != nil {
+			continue
+		}
+		if cfg.Type != "ws" || cfg.Security != "tls" || cfg.CFOptimize == "off" {
+			continue
+		}
+		for _, candidate := range []string{cfg.SNI, cfg.Host, cfg.ServerHost} {
+			c := strings.TrimSpace(candidate)
+			if c != "" && net.ParseIP(c) == nil {
+				return c
+			}
+		}
+	}
+	return ""
 }

@@ -1,9 +1,12 @@
 package outbound
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +17,8 @@ type NodeInfo struct {
 	Name          string `json:"name"`
 	Protocol      string `json:"protocol"`
 	Address       string `json:"address"`
+	DialAddress   string `json:"dialAddress,omitempty"`
+	CFOptimized   bool   `json:"cfOptimized,omitempty"`
 	Active        bool   `json:"active"`
 	LastLatencyMs *int64 `json:"lastLatencyMs"`
 	LastError     string `json:"lastError,omitempty"`
@@ -26,17 +31,36 @@ type managedNode struct {
 	lastError     string
 }
 
+type trackedConn struct {
+	net.Conn
+	mgr       *Manager
+	closeOnce sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.mgr.untrackConn(c)
+	})
+	return c.Conn.Close()
+}
+
 // Manager manages multiple Outbound instances and routes DialContext calls to the active one.
 type Manager struct {
 	mu         sync.RWMutex
 	nodes      []*managedNode
 	activeName string
 	onChange   func(activeName string, uris []string)
+
+	connMu        sync.Mutex
+	activeConns   map[*trackedConn]struct{}
+	connResetters []func()
 }
 
 // NewManager creates an outbound Manager from a list of node URIs and an optional active node name.
 func NewManager(uris []string, activeName string) (*Manager, error) {
-	m := &Manager{}
+	m := &Manager{
+		activeConns: make(map[*trackedConn]struct{}),
+	}
 	for _, raw := range uris {
 		if strings.TrimSpace(raw) == "" {
 			continue
@@ -143,7 +167,8 @@ func (m *Manager) Remove(name string) error {
 	}
 	removed := m.nodes[idx]
 	m.nodes = append(m.nodes[:idx], m.nodes[idx+1:]...)
-	if m.activeName == name {
+	wasActive := m.activeName == name
+	if wasActive {
 		if len(m.nodes) > 0 {
 			m.activeName = m.nodes[0].name
 		} else {
@@ -153,21 +178,94 @@ func (m *Manager) Remove(name string) error {
 	m.notifyChangeLocked()
 	m.mu.Unlock()
 
+	if wasActive {
+		m.ResetActiveConnections()
+	}
 	return removed.outbound.Close()
 }
 
-// Select switches the active outbound node by name.
+// Select switches the active outbound node by name and immediately closes stale connections.
 func (m *Manager) Select(name string) error {
+	_, err := m.SelectAndCount(name)
+	return err
+}
+
+// SelectAndCount switches the active outbound node by name, closes existing active connections,
+// and returns how many tracked connections were closed.
+func (m *Manager) SelectAndCount(name string) (int, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	found := false
+	changed := false
 	for _, n := range m.nodes {
 		if n.name == name {
-			m.activeName = name
-			m.notifyChangeLocked()
-			return nil
+			found = true
+			if m.activeName != name {
+				m.activeName = name
+				changed = true
+				m.notifyChangeLocked()
+			}
+			break
 		}
 	}
-	return fmt.Errorf("outbound node %q not found", name)
+	m.mu.Unlock()
+	if !found {
+		return 0, fmt.Errorf("outbound node %q not found", name)
+	}
+	if changed {
+		return m.ResetActiveConnections(), nil
+	}
+	return 0, nil
+}
+
+// RegisterConnResetter registers a callback (e.g. closing idle HTTP transport pools) invoked on node/IP switch.
+func (m *Manager) RegisterConnResetter(fn func()) {
+	if fn == nil {
+		return
+	}
+	m.connMu.Lock()
+	m.connResetters = append(m.connResetters, fn)
+	m.connMu.Unlock()
+}
+
+// ResetActiveConnections closes all tracked active outbound connections and notifies registered resetters.
+func (m *Manager) ResetActiveConnections() int {
+	m.connMu.Lock()
+	conns := make([]*trackedConn, 0, len(m.activeConns))
+	for tc := range m.activeConns {
+		conns = append(conns, tc)
+	}
+	m.activeConns = make(map[*trackedConn]struct{})
+	resetters := make([]func(), len(m.connResetters))
+	copy(resetters, m.connResetters)
+	m.connMu.Unlock()
+
+	for _, tc := range conns {
+		_ = tc.Conn.Close()
+	}
+	for _, fn := range resetters {
+		fn()
+	}
+	return len(conns)
+}
+
+func (m *Manager) trackConn(conn net.Conn) net.Conn {
+	if conn == nil {
+		return nil
+	}
+	tc := &trackedConn{Conn: conn, mgr: m}
+	m.connMu.Lock()
+	if m.activeConns == nil {
+		m.activeConns = make(map[*trackedConn]struct{})
+	}
+	m.activeConns[tc] = struct{}{}
+	m.connMu.Unlock()
+	return tc
+}
+
+func (m *Manager) untrackConn(tc *trackedConn) {
+	m.connMu.Lock()
+	delete(m.activeConns, tc)
+	m.connMu.Unlock()
 }
 
 // Active returns the currently active Outbound, or nil if none is configured.
@@ -209,7 +307,7 @@ func (m *Manager) List() []NodeInfo {
 }
 
 func (m *Manager) toInfoLocked(n *managedNode) NodeInfo {
-	return NodeInfo{
+	info := NodeInfo{
 		Name:          n.name,
 		Protocol:      n.outbound.Protocol(),
 		Address:       n.outbound.Address(),
@@ -217,6 +315,10 @@ func (m *Manager) toInfoLocked(n *managedNode) NodeInfo {
 		LastLatencyMs: n.lastLatencyMs,
 		LastError:     n.lastError,
 	}
+	if dp, ok := n.outbound.(DialInfoProvider); ok {
+		info.DialAddress, info.CFOptimized = dp.DialInfo()
+	}
+	return info
 }
 
 // DialContext dials target address through the currently active outbound.
@@ -225,10 +327,88 @@ func (m *Manager) DialContext(ctx context.Context, network, address string) (net
 	if ob == nil {
 		return nil, fmt.Errorf("no outbound proxy node configured")
 	}
-	return ob.DialContext(ctx, network, address)
+	conn, err := ob.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return m.trackConn(conn), nil
 }
 
-// TestLatency dials a target address (e.g. "www.gstatic.com:80" or "cp.cloudflare.com:80") via the named node.
+// CheckExitIP queries external IP echo endpoints using a fresh non-pooled connection through the active outbound.
+func (m *Manager) CheckExitIP(ctx context.Context) (ip string, nodeName string, latencyMs int64, err error) {
+	m.mu.RLock()
+	var ob Outbound
+	for _, n := range m.nodes {
+		if n.name == m.activeName {
+			ob = n.outbound
+			nodeName = n.name
+			break
+		}
+	}
+	if ob == nil && len(m.nodes) > 0 {
+		ob = m.nodes[0].outbound
+		nodeName = m.nodes[0].name
+	}
+	m.mu.RUnlock()
+
+	if ob == nil {
+		return "", "", 0, fmt.Errorf("no outbound proxy node configured")
+	}
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext:       ob.DialContext,
+			DisableKeepAlives: true,
+			Proxy:             nil,
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	endpoints := []string{
+		"http://api.ipify.org",
+		"http://checkip.amazonaws.com",
+	}
+	start := time.Now()
+	var lastErr error
+	for _, ep := range endpoints {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, ep, nil)
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		req.Header.Set("User-Agent", "smartpac-exitcheck/1.0")
+		resp, derr := client.Do(req)
+		if derr != nil {
+			lastErr = derr
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 128))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("%s returned HTTP %d", ep, resp.StatusCode)
+			continue
+		}
+		candidate := strings.TrimSpace(string(body))
+		if parsed := net.ParseIP(candidate); parsed != nil {
+			ms := time.Since(start).Milliseconds()
+			if ms < 1 {
+				ms = 1
+			}
+			return parsed.String(), nodeName, ms, nil
+		}
+		lastErr = fmt.Errorf("invalid IP response from %s: %q", ep, candidate)
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("failed to determine exit IP")
+	}
+	return "", nodeName, 0, lastErr
+}
+
+// TestLatency dials a target address (e.g. "www.gstatic.com:80") via the named node.
 func (m *Manager) TestLatency(ctx context.Context, name, targetAddr string) (int64, error) {
 	m.mu.RLock()
 	var targetNode *managedNode
@@ -244,8 +424,17 @@ func (m *Manager) TestLatency(ctx context.Context, name, targetAddr string) (int
 	}
 
 	if targetAddr == "" {
-		targetAddr = "cp.cloudflare.com:80"
+		targetAddr = "www.gstatic.com:80"
 	}
+	targetHost, _, err := net.SplitHostPort(targetAddr)
+	if err != nil {
+		targetHost = targetAddr
+	}
+	reqLine := fmt.Sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", targetHost)
+	if strings.EqualFold(targetHost, "www.gstatic.com") {
+		reqLine = fmt.Sprintf("GET /generate_204 HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", targetHost)
+	}
+
 	start := time.Now()
 	conn, err := targetNode.outbound.DialContext(ctx, "tcp", targetAddr)
 	if err != nil {
@@ -255,13 +444,19 @@ func (m *Manager) TestLatency(ctx context.Context, name, targetAddr string) (int
 		return 0, err
 	}
 	// Send minimal HTTP request to verify end-to-end tunnel stream actually flows.
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	_, writeErr := conn.Write([]byte("HEAD / HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n"))
+	deadline := time.Now().Add(5 * time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(deadline)
+	_, writeErr := conn.Write([]byte(reqLine))
 	if writeErr == nil {
-		buf := make([]byte, 16)
-		_, readErr := conn.Read(buf)
-		if readErr != nil {
+		buf := make([]byte, 32)
+		n, readErr := conn.Read(buf)
+		if readErr != nil && n == 0 {
 			writeErr = readErr
+		} else if n > 0 && !bytes.HasPrefix(bytes.ToUpper(buf[:n]), []byte("HTTP/")) {
+			writeErr = fmt.Errorf("unexpected response: %q", string(buf[:n]))
 		}
 	}
 	_ = conn.Close()
@@ -284,8 +479,10 @@ func (m *Manager) TestLatency(ctx context.Context, name, targetAddr string) (int
 	return ms, nil
 }
 
-// Close closes all managed outbounds.
+// Close closes all managed outbounds and active connections.
 func (m *Manager) Close() error {
+	m.ResetActiveConnections()
+
 	m.mu.Lock()
 	nodes := m.nodes
 	m.nodes = nil

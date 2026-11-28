@@ -36,9 +36,41 @@ const (
 	defaultDialWait      = 15 * time.Second
 )
 
+// CFIPResolver provides Cloudflare optimal edge IP resolution and health feedback.
+type CFIPResolver interface {
+	IsCloudflareHost(ctx context.Context, host string) (bool, error)
+	CurrentIP() string
+	ReportSuccess(ip string)
+	ReportFailure(ip string)
+}
+
+var (
+	cfResolverMu sync.RWMutex
+	cfResolver   CFIPResolver
+)
+
+// SetCFIPResolver sets the global Cloudflare optimal IP resolver used by VLESS outbounds.
+func SetCFIPResolver(r CFIPResolver) {
+	cfResolverMu.Lock()
+	cfResolver = r
+	cfResolverMu.Unlock()
+}
+
+func getCFIPResolver() CFIPResolver {
+	cfResolverMu.RLock()
+	r := cfResolver
+	cfResolverMu.RUnlock()
+	return r
+}
+
 // Outbound implements VLESS v0 client transport (WebSocket + TLS + Early Data, and TCP).
 type Outbound struct {
 	cfg *Config
+
+	cfMu       sync.Mutex
+	cfChecked  bool
+	cfHost     bool
+	cfChecking bool
 }
 
 // New constructs a VLESS Outbound from a vless:// share URI.
@@ -47,7 +79,16 @@ func New(rawURI string) (*Outbound, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Outbound{cfg: cfg}, nil
+	ob := &Outbound{cfg: cfg}
+	if r := getCFIPResolver(); r != nil && cfg.Type == "ws" && cfg.Security == "tls" && cfg.CFOptimize == "auto" {
+		ob.cfChecking = true
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			ob.isCFEnabled(ctx)
+		}()
+	}
+	return ob, nil
 }
 
 func (o *Outbound) Name() string     { return o.cfg.Name }
@@ -55,6 +96,107 @@ func (o *Outbound) Protocol() string { return "vless" }
 func (o *Outbound) Address() string  { return o.cfg.ServerAddr() }
 func (o *Outbound) RawURI() string   { return o.cfg.RawURI }
 func (o *Outbound) Close() error     { return nil }
+
+// DialInfo reports the effective dial target and whether Cloudflare IP optimization applies to this outbound.
+func (o *Outbound) DialInfo() (string, bool) {
+	r := getCFIPResolver()
+	if r == nil || o.cfg.CFOptimize == "off" {
+		return o.cfg.ServerAddr(), false
+	}
+
+	var cfEnabled bool
+	switch o.cfg.CFOptimize {
+	case "on":
+		cfEnabled = true
+	default:
+		if o.cfg.Type != "ws" || o.cfg.Security != "tls" {
+			return o.cfg.ServerAddr(), false
+		}
+		o.cfMu.Lock()
+		checked := o.cfChecked
+		cfEnabled = o.cfHost
+		checking := o.cfChecking
+		if !checked && !checking {
+			o.cfChecking = true
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				o.isCFEnabled(ctx)
+			}()
+		}
+		o.cfMu.Unlock()
+	}
+
+	if !cfEnabled {
+		return o.cfg.ServerAddr(), false
+	}
+	if ip := r.CurrentIP(); ip != "" {
+		return net.JoinHostPort(ip, o.cfg.ServerPort), true
+	}
+	return o.cfg.ServerAddr(), true
+}
+
+func (o *Outbound) isCFEnabled(ctx context.Context) bool {
+	if o.cfg.CFOptimize == "off" {
+		return false
+	}
+	if o.cfg.CFOptimize == "on" {
+		return true
+	}
+	if o.cfg.Type != "ws" || o.cfg.Security != "tls" {
+		return false
+	}
+
+	o.cfMu.Lock()
+	if o.cfChecked {
+		res := o.cfHost
+		o.cfMu.Unlock()
+		return res
+	}
+	o.cfMu.Unlock()
+
+	r := getCFIPResolver()
+	if r == nil {
+		return false
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ok, err := r.IsCloudflareHost(checkCtx, o.cfg.ServerHost)
+
+	o.cfMu.Lock()
+	o.cfChecking = false
+	if err == nil {
+		o.cfChecked = true
+		o.cfHost = ok
+	}
+	res := o.cfHost
+	o.cfMu.Unlock()
+	return res
+}
+
+func (o *Outbound) resolveDialAddr(ctx context.Context) (dialAddr string, optIP string) {
+	r := getCFIPResolver()
+	if r != nil && o.isCFEnabled(ctx) {
+		if ip := r.CurrentIP(); ip != "" {
+			return net.JoinHostPort(ip, o.cfg.ServerPort), ip
+		}
+	}
+	return o.cfg.ServerAddr(), ""
+}
+
+func (o *Outbound) reportDialResult(optIP string, err error) {
+	if optIP == "" {
+		return
+	}
+	if r := getCFIPResolver(); r != nil {
+		if err != nil {
+			r.ReportFailure(optIP)
+		} else {
+			r.ReportSuccess(optIP)
+		}
+	}
+}
 
 // DialContext opens a VLESS tunnel to the destination address (host:port).
 func (o *Outbound) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -73,10 +215,12 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 }
 
 func (o *Outbound) dialTCP(ctx context.Context, reqHeader []byte) (net.Conn, error) {
+	dialAddr, optIP := o.resolveDialAddr(ctx)
 	dialer := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
-	rawConn, err := dialer.DialContext(ctx, "tcp", o.cfg.ServerAddr())
+	rawConn, err := dialer.DialContext(ctx, "tcp", dialAddr)
 	if err != nil {
-		return nil, fmt.Errorf("vless tcp dial %s: %w", o.cfg.ServerAddr(), err)
+		o.reportDialResult(optIP, err)
+		return nil, fmt.Errorf("vless tcp dial %s: %w", dialAddr, err)
 	}
 
 	conn := rawConn
@@ -88,10 +232,12 @@ func (o *Outbound) dialTCP(ctx context.Context, reqHeader []byte) (net.Conn, err
 		})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = rawConn.Close()
+			o.reportDialResult(optIP, err)
 			return nil, fmt.Errorf("vless tls handshake %s: %w", o.cfg.SNI, err)
 		}
 		conn = tlsConn
 	}
+	o.reportDialResult(optIP, nil)
 
 	if _, err := conn.Write(reqHeader); err != nil {
 		_ = conn.Close()
@@ -127,22 +273,28 @@ func (o *Outbound) dialWS(ctx context.Context, reqHeader []byte) (net.Conn, erro
 		}
 	}
 
-	dialer := &websocket.Dialer{
-		NetDialContext: func(dCtx context.Context, network, _ string) (net.Conn, error) {
-			d := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
-			return d.DialContext(dCtx, network, o.cfg.ServerAddr())
-		},
-		TLSClientConfig:  tlsCfg,
-		HandshakeTimeout: defaultDialWait,
-		ReadBufferSize:   32 * 1024,
-		WriteBufferSize:  32 * 1024,
+	dialWSWithReport := func(dCtx context.Context, earlyData []byte) (*websocket.Conn, error) {
+		dialAddr, optIP := o.resolveDialAddr(dCtx)
+		dialer := &websocket.Dialer{
+			NetDialContext: func(ndCtx context.Context, network, _ string) (net.Conn, error) {
+				d := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
+				return d.DialContext(ndCtx, network, dialAddr)
+			},
+			TLSClientConfig:  tlsCfg,
+			HandshakeTimeout: defaultDialWait,
+			ReadBufferSize:   32 * 1024,
+			WriteBufferSize:  32 * 1024,
+		}
+		wsConn, err := dialWebSocket(dCtx, dialer, wsURL.String(), o.cfg.Host, earlyData)
+		o.reportDialResult(optIP, err)
+		return wsConn, err
 	}
 
 	// If early data is enabled, defer the WebSocket handshake until the first Write
 	// so the VLESS header + initial payload can be packed into Sec-WebSocket-Protocol (0-RTT).
 	if o.cfg.MaxEarlyData > 0 {
 		wc := &vlessWSConn{
-			dialer:       dialer,
+			dialWSFn:     dialWSWithReport,
 			wsURL:        wsURL.String(),
 			hostHeader:   o.cfg.Host,
 			reqHeader:    reqHeader,
@@ -152,7 +304,7 @@ func (o *Outbound) dialWS(ctx context.Context, reqHeader []byte) (net.Conn, erro
 		return wc, nil
 	}
 
-	wsConn, err := dialWebSocket(ctx, dialer, wsURL.String(), o.cfg.Host, nil)
+	wsConn, err := dialWSWithReport(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +313,6 @@ func (o *Outbound) dialWS(ctx context.Context, reqHeader []byte) (net.Conn, erro
 		return nil, fmt.Errorf("vless ws write header: %w", err)
 	}
 	wc := &vlessWSConn{
-		dialer:   dialer,
 		wsURL:    wsURL.String(),
 		ws:       wsConn,
 		dialed:   true,
@@ -269,17 +420,19 @@ func (c *vlessStreamConn) Read(p []byte) (int, error) {
 
 // vlessWSConn adapts a WebSocket connection into a net.Conn with VLESS v0 framing and 0-RTT early data.
 type vlessWSConn struct {
-	dialer       *websocket.Dialer
+	dialWSFn     func(ctx context.Context, earlyData []byte) (*websocket.Conn, error)
 	wsURL        string
 	hostHeader   string
 	reqHeader    []byte
 	maxEarlyData int
 
-	dialMu   sync.Mutex
-	dialed   bool
-	dialErr  error
-	dialedCh chan struct{}
-	ws       *websocket.Conn
+	dialMu        sync.Mutex
+	dialed        bool
+	dialErr       error
+	dialedCh      chan struct{}
+	ws            *websocket.Conn
+	readDeadline  time.Time
+	writeDeadline time.Time
 
 	writeMu sync.Mutex
 	readMu  sync.Mutex
@@ -320,15 +473,30 @@ func (c *vlessWSConn) ensureDialedWithPayload(firstPayload []byte) ([]byte, erro
 		rest = combined
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultDialWait)
+	dialTimeout := defaultDialWait
+	if !c.writeDeadline.IsZero() {
+		if rem := time.Until(c.writeDeadline); rem < dialTimeout {
+			if rem <= 0 {
+				rem = time.Millisecond
+			}
+			dialTimeout = rem
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 	defer cancel()
 
-	wsConn, err := dialWebSocket(ctx, c.dialer, c.wsURL, c.hostHeader, early)
+	wsConn, err := c.dialWSFn(ctx, early)
 	c.dialed = true
 	if err != nil {
 		c.dialErr = err
 		close(c.dialedCh)
 		return nil, err
+	}
+	if !c.readDeadline.IsZero() {
+		_ = wsConn.SetReadDeadline(c.readDeadline)
+	}
+	if !c.writeDeadline.IsZero() {
+		_ = wsConn.SetWriteDeadline(c.writeDeadline)
 	}
 	c.ws = wsConn
 	close(c.dialedCh)
@@ -499,6 +667,7 @@ func (c *vlessWSConn) SetDeadline(t time.Time) error {
 
 func (c *vlessWSConn) SetReadDeadline(t time.Time) error {
 	c.dialMu.Lock()
+	c.readDeadline = t
 	ws := c.ws
 	c.dialMu.Unlock()
 	if ws == nil {
@@ -509,6 +678,7 @@ func (c *vlessWSConn) SetReadDeadline(t time.Time) error {
 
 func (c *vlessWSConn) SetWriteDeadline(t time.Time) error {
 	c.dialMu.Lock()
+	c.writeDeadline = t
 	ws := c.ws
 	c.dialMu.Unlock()
 	if ws == nil {

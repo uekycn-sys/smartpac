@@ -8,28 +8,50 @@ import (
 	"strings"
 )
 
+// CFOptimizeConfig controls automatic Cloudflare edge IP optimization ("优选 IP").
+type CFOptimizeConfig struct {
+	Enabled                *bool    `json:"enabled,omitempty"`
+	SampleCount            int      `json:"sampleCount,omitempty"`
+	Concurrency            int      `json:"concurrency,omitempty"`
+	TimeoutMs              int      `json:"timeoutMs,omitempty"`
+	TopCount               int      `json:"topCount,omitempty"`
+	RefreshIntervalMinutes int      `json:"refreshIntervalMinutes,omitempty"`
+	CacheFile              string   `json:"cacheFile,omitempty"`
+	TestHost               string   `json:"testHost,omitempty"`
+	CustomCIDRs            []string `json:"customCIDRs,omitempty"`
+}
+
 // Config holds the runtime configuration for smartpac.
 type Config struct {
-	ProxyListen              string   `json:"proxyListen"`
-	HTTPSListen              string   `json:"httpsListen,omitempty"`
-	HTTPSCert                string   `json:"httpsCert,omitempty"`
-	HTTPSKey                 string   `json:"httpsKey,omitempty"`
-	PACListen                string   `json:"pacListen"`
-	PACFile                  string   `json:"pacFile"`
-	DataFile                 string   `json:"dataFile"`
-	DirectTimeoutMs          int      `json:"directTimeoutMs"`
-	ProxyTimeoutMs           int      `json:"proxyTimeoutMs"`
-	ProbeConcurrency         int      `json:"probeConcurrency"`
-	PACDebounceMs            int      `json:"pacDebounceMs"`
-	RecheckScanIntervalHours int      `json:"recheckScanIntervalHours"`
-	RecheckNormalAgeDays     int      `json:"recheckNormalAgeDays"`
-	RecheckFailedAgeHours    int      `json:"recheckFailedAgeHours"`
-	RecheckBatchLimit        int      `json:"recheckBatchLimit"`
-	RecheckEnqueueIntervalMs int      `json:"recheckEnqueueIntervalMs"`
-	ActiveNode               string   `json:"activeNode,omitempty"`
-	Nodes                    []string `json:"nodes"`
-	AuthUsername             string   `json:"authUsername,omitempty"`
-	AuthPassword             string   `json:"authPassword,omitempty"`
+	ProxyListen              string            `json:"proxyListen"`
+	HTTPSListen              string            `json:"httpsListen,omitempty"`
+	HTTPSCert                string            `json:"httpsCert,omitempty"`
+	HTTPSKey                 string            `json:"httpsKey,omitempty"`
+	PACListen                string            `json:"pacListen"`
+	PACFile                  string            `json:"pacFile"`
+	DataFile                 string            `json:"dataFile"`
+	DirectTimeoutMs          int               `json:"directTimeoutMs"`
+	ProxyTimeoutMs           int               `json:"proxyTimeoutMs"`
+	ProbeConcurrency         int               `json:"probeConcurrency"`
+	PACDebounceMs            int               `json:"pacDebounceMs"`
+	RecheckScanIntervalHours int               `json:"recheckScanIntervalHours"`
+	RecheckNormalAgeDays     int               `json:"recheckNormalAgeDays"`
+	RecheckFailedAgeHours    int               `json:"recheckFailedAgeHours"`
+	RecheckBatchLimit        int               `json:"recheckBatchLimit"`
+	RecheckEnqueueIntervalMs int               `json:"recheckEnqueueIntervalMs"`
+	ActiveNode               string            `json:"activeNode,omitempty"`
+	Nodes                    []string          `json:"nodes"`
+	AuthUsername             string            `json:"authUsername,omitempty"`
+	AuthPassword             string            `json:"authPassword,omitempty"`
+	CFOptimize               *CFOptimizeConfig `json:"cfOptimize,omitempty"`
+}
+
+// CFOptimizeEnabled reports whether Cloudflare optimal IP selection is enabled (defaults to true).
+func (c *Config) CFOptimizeEnabled() bool {
+	if c == nil || c.CFOptimize == nil || c.CFOptimize.Enabled == nil {
+		return true
+	}
+	return *c.CFOptimize.Enabled
 }
 
 // Default returns a Config populated with sensible defaults compatible with smart-pac.js.
@@ -127,6 +149,27 @@ func (c *Config) normalizeDefaults() {
 	}
 	if c.RecheckEnqueueIntervalMs <= 0 {
 		c.RecheckEnqueueIntervalMs = def.RecheckEnqueueIntervalMs
+	}
+	if c.CFOptimize == nil {
+		c.CFOptimize = &CFOptimizeConfig{}
+	}
+	if c.CFOptimize.SampleCount <= 0 {
+		c.CFOptimize.SampleCount = 160
+	}
+	if c.CFOptimize.Concurrency <= 0 {
+		c.CFOptimize.Concurrency = 40
+	}
+	if c.CFOptimize.TimeoutMs <= 0 {
+		c.CFOptimize.TimeoutMs = 1800
+	}
+	if c.CFOptimize.TopCount <= 0 {
+		c.CFOptimize.TopCount = 10
+	}
+	if c.CFOptimize.RefreshIntervalMinutes <= 0 {
+		c.CFOptimize.RefreshIntervalMinutes = 60
+	}
+	if c.CFOptimize.CacheFile == "" {
+		c.CFOptimize.CacheFile = ".cf-optimal-ips.json"
 	}
 }
 

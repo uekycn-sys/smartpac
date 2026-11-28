@@ -4,6 +4,7 @@ config.json
 # Generated PAC and state files
 *.pac.txt
 .smart-pac-data.json
+.cf-optimal-ips.json
 *.tmp
 
 # Build outputs

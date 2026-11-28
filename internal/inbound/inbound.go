@@ -49,7 +49,12 @@ func Relay(a, b net.Conn) {
 
 	copyDir := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
+		_, err := io.Copy(dst, src)
+		if err != nil {
+			_ = dst.Close()
+			_ = src.Close()
+			return
+		}
 		if cw, ok := dst.(closeWriter); ok {
 			_ = cw.CloseWrite()
 		} else {

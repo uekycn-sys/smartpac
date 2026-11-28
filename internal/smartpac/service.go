@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/uekycn-sys/smartpac/internal/cfip"
 	"github.com/uekycn-sys/smartpac/internal/config"
 	"github.com/uekycn-sys/smartpac/internal/inbound"
 	"github.com/uekycn-sys/smartpac/internal/inbound/httpproxy"
@@ -28,6 +29,7 @@ type StateSnapshot struct {
 	Summary   StateSummary        `json:"summary"`
 	Config    StateConfig         `json:"config"`
 	Outbounds []outbound.NodeInfo `json:"outbounds"`
+	CFIP      *cfip.Snapshot      `json:"cfip,omitempty"`
 	Domains   []DomainRow         `json:"domains"`
 }
 
@@ -69,9 +71,10 @@ type probeJob struct {
 
 // Service implements the self-learning Smart PAC proxy, dual-channel prober, PAC compiler, and Web Dashboard.
 type Service struct {
-	cfg      *config.Config
+	cfg       *config.Config
 	outbounds *outbound.Manager
-	pacOpts  PACOptions
+	cfipMgr   *cfip.Manager
+	pacOpts   PACOptions
 
 	mu          sync.Mutex
 	store       *Store
@@ -121,6 +124,18 @@ func NewService(cfg *config.Config, mgr *outbound.Manager) *Service {
 func (s *Service) Name() string       { return "smart-pac" }
 func (s *Service) Protocol() string   { return "pac+http+socks5" }
 func (s *Service) ListenAddr() string { return s.mixedSrv.ListenAddr() }
+
+// SetCFIPManager attaches a Cloudflare optimal IP manager for API exposure and dashboard control.
+func (s *Service) SetCFIPManager(m *cfip.Manager) {
+	s.mu.Lock()
+	s.cfipMgr = m
+	s.mu.Unlock()
+}
+
+// CloseIdleConnections closes any idle pooled outbound HTTP connections held by the PAC HTTP proxy handler.
+func (s *Service) CloseIdleConnections() {
+	s.proxyHandlr.Close()
+}
 
 // DialRouting records the visit, updates/schedules probing, and dials DIRECT or via the active Outbound.
 func (s *Service) DialRouting(ctx context.Context, network, address string) (net.Conn, error) {
@@ -255,6 +270,14 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleAPIOutboundAdd(w, r)
 	case "/api/outbounds/remove":
 		s.handleAPIOutboundRemove(w, r)
+	case "/api/outbound/exit-ip":
+		s.handleAPIOutboundExitIP(w, r)
+	case "/api/cfip":
+		s.handleAPICFIPStatus(w, r)
+	case "/api/cfip/scan":
+		s.handleAPICFIPScan(w, r)
+	case "/api/cfip/select":
+		s.handleAPICFIPSelect(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -388,11 +411,88 @@ func (s *Service) handleAPIOutboundSelect(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := s.outbounds.Select(body.Name); err != nil {
+	closed, err := s.outbounds.SelectAndCount(body.Name)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "closedConns": closed})
+}
+
+func (s *Service) handleAPIOutboundExitIP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || s.outbounds == nil {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	ip, nodeName, ms, err := s.outbounds.CheckExitIP(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "node": nodeName})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ip": ip, "node": nodeName, "latencyMs": ms})
+}
+
+func (s *Service) handleAPICFIPStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	mgr := s.cfipMgr
+	s.mu.Unlock()
+	if mgr == nil {
+		writeJSON(w, http.StatusOK, cfip.Snapshot{Enabled: false, Candidates: []cfip.IPResult{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, mgr.Snapshot())
+}
+
+func (s *Service) handleAPICFIPScan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	mgr := s.cfipMgr
+	s.mu.Unlock()
+	if mgr == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Cloudflare 优选 IP 功能未初始化"})
+		return
+	}
+	started := mgr.TriggerScan()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": started, "cfip": mgr.Snapshot()})
+}
+
+func (s *Service) handleAPICFIPSelect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	mgr := s.cfipMgr
+	s.mu.Unlock()
+	if mgr == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Cloudflare 优选 IP 功能未初始化"})
+		return
+	}
+	var body struct {
+		IP string `json:"ip"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := mgr.SelectIP(body.IP); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	closed := 0
+	if s.outbounds != nil {
+		closed = s.outbounds.ResetActiveConnections()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "closedConns": closed, "cfip": mgr.Snapshot()})
 }
 
 func (s *Service) handleAPIOutboundTest(w http.ResponseWriter, r *http.Request) {
@@ -814,11 +914,17 @@ func (s *Service) GetStateSnapshot() StateSnapshot {
 	}
 	queueLen := len(s.probeQueue) + len(s.activeSet)
 	pacUpdatedAt := s.store.PACUpdatedAt
+	cfMgr := s.cfipMgr
 	s.mu.Unlock()
 
 	var nodes []outbound.NodeInfo
 	if s.outbounds != nil {
 		nodes = s.outbounds.List()
+	}
+	var cfSnap *cfip.Snapshot
+	if cfMgr != nil {
+		snap := cfMgr.Snapshot()
+		cfSnap = &snap
 	}
 
 	return StateSnapshot{
@@ -835,6 +941,7 @@ func (s *Service) GetStateSnapshot() StateSnapshot {
 			HTTPS:    s.cfg.HTTPSListen,
 		},
 		Outbounds: nodes,
+		CFIP:      cfSnap,
 		Domains:   rows,
 	}
 }

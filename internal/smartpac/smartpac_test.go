@@ -8,7 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/uekycn-sys/smartpac/internal/cfip"
 	"github.com/uekycn-sys/smartpac/internal/config"
+	"github.com/uekycn-sys/smartpac/internal/outbound"
+	_ "github.com/uekycn-sys/smartpac/internal/outbound/direct"
 )
 
 func TestClassifyHost(t *testing.T) {
@@ -137,5 +140,64 @@ func TestBuildPACContentAndServiceAPI(t *testing.T) {
 	}
 	if snap.Summary.DirectCount != 1 {
 		t.Errorf("DirectCount = %d, want 1", snap.Summary.DirectCount)
+	}
+}
+
+func TestServiceCFIPAndOutboundSwitchAPI(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.PACFile = filepath.Join(dir, "1180.pac.txt")
+	cfg.DataFile = filepath.Join(dir, ".smart-pac-data.json")
+
+	mgr, err := outbound.NewManager([]string{
+		"direct://local#DirectA",
+		"direct://local#DirectB",
+	}, "DIRECT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	cfMgr := cfip.NewManager(cfip.Options{
+		Enabled:   true,
+		CacheFile: filepath.Join(dir, ".cf-optimal-ips.json"),
+	})
+
+	svc := NewService(cfg, mgr)
+	svc.SetCFIPManager(cfMgr)
+	defer svc.Close()
+
+	// Switch outbound via API
+	req := httptest.NewRequest(http.MethodPost, "/api/outbounds/select", strings.NewReader(`{"name":"DIRECT-2"}`))
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/outbounds/select status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	// Select CF IP manually via API
+	req = httptest.NewRequest(http.MethodPost, "/api/cfip/select", strings.NewReader(`{"ip":"104.16.132.229"}`))
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/cfip/select status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if cfMgr.CurrentIP() != "104.16.132.229" {
+		t.Fatalf("cfMgr.CurrentIP() = %q, want 104.16.132.229", cfMgr.CurrentIP())
+	}
+
+	// Verify GET /api/state includes CFIP snapshot
+	req = httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/state status = %d", rec.Code)
+	}
+	var snap StateSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.CFIP == nil || snap.CFIP.CurrentIP != "104.16.132.229" {
+		t.Fatalf("StateSnapshot.CFIP = %+v", snap.CFIP)
 	}
 }

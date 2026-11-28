@@ -86,6 +86,11 @@ func (s *Server) Start(ctx context.Context) error {
 	return err
 }
 
+// CloseIdleConnections closes any idle pooled outbound HTTP connections.
+func (s *Server) CloseIdleConnections() {
+	s.handler.Close()
+}
+
 // Close stops the HTTPS proxy server.
 func (s *Server) Close() error {
 	s.mu.Lock()

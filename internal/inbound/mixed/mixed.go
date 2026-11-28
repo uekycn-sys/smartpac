@@ -123,6 +123,13 @@ func (s *Server) dispatch(ctx context.Context, raw net.Conn) {
 	}
 }
 
+// CloseIdleConnections closes any idle pooled outbound HTTP connections held by the embedded HTTP proxy.
+func (s *Server) CloseIdleConnections() {
+	if s.httpCloser != nil {
+		s.httpCloser()
+	}
+}
+
 // Close shuts down the listener and embedded HTTP server.
 func (s *Server) Close() error {
 	s.mu.Lock()

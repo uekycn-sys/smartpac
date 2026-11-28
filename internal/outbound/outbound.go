@@ -21,6 +21,11 @@ type Outbound interface {
 	Close() error
 }
 
+// DialInfoProvider can be implemented by outbounds that dynamically resolve an optimal dial address (e.g. Cloudflare IP).
+type DialInfoProvider interface {
+	DialInfo() (dialAddr string, cfOptimized bool)
+}
+
 // PacketConn is an optional UDP packet connection abstraction for future UDP relay support.
 type PacketConn interface {
 	ReadFrom(b []byte) (int, net.Addr, error)

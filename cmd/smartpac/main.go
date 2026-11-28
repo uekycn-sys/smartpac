@@ -10,12 +10,15 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/uekycn-sys/smartpac/internal/cfip"
 	"github.com/uekycn-sys/smartpac/internal/config"
 	"github.com/uekycn-sys/smartpac/internal/inbound/httpproxy"
 	"github.com/uekycn-sys/smartpac/internal/inbound/httpsproxy"
 	"github.com/uekycn-sys/smartpac/internal/inbound/mixed"
 	"github.com/uekycn-sys/smartpac/internal/outbound"
+	"github.com/uekycn-sys/smartpac/internal/outbound/vless"
 	"github.com/uekycn-sys/smartpac/internal/smartpac"
 
 	// Register built-in outbound protocols.
@@ -24,7 +27,7 @@ import (
 	_ "github.com/uekycn-sys/smartpac/internal/outbound/vless"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 type multiStringFlag []string
 
@@ -114,16 +117,45 @@ func main() {
 		return
 	}
 
+	cfTestHost := strings.TrimSpace(cfg.CFOptimize.TestHost)
+	if cfTestHost == "" {
+		cfTestHost = vless.ExtractCFTestHost(cfg.Nodes)
+	}
+	cfipMgr := cfip.NewManager(cfip.Options{
+		Enabled:         cfg.CFOptimizeEnabled(),
+		SampleCount:     cfg.CFOptimize.SampleCount,
+		Concurrency:     cfg.CFOptimize.Concurrency,
+		Timeout:         time.Duration(cfg.CFOptimize.TimeoutMs) * time.Millisecond,
+		TopCount:        cfg.CFOptimize.TopCount,
+		RefreshInterval: time.Duration(cfg.CFOptimize.RefreshIntervalMinutes) * time.Minute,
+		CacheFile:       cfg.CFOptimize.CacheFile,
+		TestHost:        cfTestHost,
+		CustomCIDRs:     cfg.CFOptimize.CustomCIDRs,
+	})
+	vless.SetCFIPResolver(cfipMgr)
+
 	mgr, err := outbound.NewManager(cfg.Nodes, cfg.ActiveNode)
 	if err != nil {
 		log.Fatalf("[smartpac] failed to initialize outbounds: %v", err)
 	}
 	defer mgr.Close()
 
+	cfipMgr.SetOnIPChange(func(oldIP, newIP string) {
+		if info, ok := mgr.ActiveInfo(); ok && info.CFOptimized {
+			closed := mgr.ResetActiveConnections()
+			log.Printf("[smartpac] CF optimal IP updated (%s -> %s), closed %d active connections", oldIP, newIP, closed)
+		}
+	})
+
 	if resolvedCfgPath != "" {
 		mgr.SetOnChange(func(activeName string, allURIs []string) {
 			cfg.ActiveNode = activeName
 			cfg.Nodes = allURIs
+			if strings.TrimSpace(cfg.CFOptimize.TestHost) == "" {
+				if host := vless.ExtractCFTestHost(allURIs); host != "" {
+					cfipMgr.SetTestHost(host)
+				}
+			}
 			if err := cfg.Save(resolvedCfgPath); err != nil {
 				log.Printf("[smartpac] warning: failed to save config %s: %v", resolvedCfgPath, err)
 			}
@@ -133,8 +165,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	go cfipMgr.Start(ctx)
+
 	// 1. Direct-to-outbound local proxy (SOCKS5 + HTTP + HTTPS CONNECT) on cfg.ProxyListen
 	upstreamProxy := mixed.New(cfg.ProxyListen, mgr.DialContext, cfg.AuthUsername, cfg.AuthPassword, nil)
+	mgr.RegisterConnResetter(upstreamProxy.CloseIdleConnections)
 	errCh := make(chan error, 3)
 	go func() {
 		if err := upstreamProxy.Start(ctx); err != nil {
@@ -150,6 +185,7 @@ func main() {
 			auth = &httpproxy.Auth{Username: cfg.AuthUsername, Password: cfg.AuthPassword}
 		}
 		tlsProxy = httpsproxy.New(cfg.HTTPSListen, cfg.HTTPSCert, cfg.HTTPSKey, mgr.DialContext, auth)
+		mgr.RegisterConnResetter(tlsProxy.CloseIdleConnections)
 		go func() {
 			if err := tlsProxy.Start(ctx); err != nil {
 				errCh <- fmt.Errorf("https proxy: %w", err)
@@ -159,6 +195,8 @@ func main() {
 
 	// 3. Smart PAC Learner + PAC HTTP server + Web Dashboard on cfg.PACListen
 	pacSvc := smartpac.NewService(cfg, mgr)
+	pacSvc.SetCFIPManager(cfipMgr)
+	mgr.RegisterConnResetter(pacSvc.CloseIdleConnections)
 	go func() {
 		if err := pacSvc.Start(ctx); err != nil {
 			errCh <- fmt.Errorf("smart-pac service: %w", err)

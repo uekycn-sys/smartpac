@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gorilla/websocket"
@@ -179,5 +180,99 @@ func TestEncodeRequestHeader(t *testing.T) {
 	}
 	if hdr[21] != addrTypeDomain || hdr[22] != 11 || string(hdr[23:]) != "example.com" {
 		t.Fatalf("domain encoding mismatch: %x", hdr[21:])
+	}
+}
+
+type mockCFResolver struct {
+	isCF    bool
+	ip      string
+	success atomic.Int32
+	failure atomic.Int32
+}
+
+func (m *mockCFResolver) IsCloudflareHost(_ context.Context, _ string) (bool, error) {
+	return m.isCF, nil
+}
+func (m *mockCFResolver) CurrentIP() string      { return m.ip }
+func (m *mockCFResolver) ReportSuccess(_ string) { m.success.Add(1) }
+func (m *mockCFResolver) ReportFailure(_ string) { m.failure.Add(1) }
+
+func TestVlessCFIPResolverRedirect(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	var gotHost, gotSNI atomic.Value
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost.Store(r.Host)
+		if r.TLS != nil {
+			gotSNI.Store(r.TLS.ServerName)
+		}
+		early, _ := base64.RawURLEncoding.DecodeString(r.Header.Get("Sec-WebSocket-Protocol"))
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+
+		var buf bytes.Buffer
+		buf.Write(early)
+		for buf.Len() < 23 {
+			_, msg, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			buf.Write(msg)
+		}
+		raw := buf.Bytes()
+		headerEnd := 23 + int(raw[22])
+		resp := append([]byte{0x00, 0x00}, raw[headerEnd:]...)
+		_ = ws.WriteMessage(websocket.BinaryMessage, resp)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port := u.Port()
+
+	mr := &mockCFResolver{isCF: true, ip: "127.0.0.1"}
+	SetCFIPResolver(mr)
+	defer SetCFIPResolver(nil)
+
+	wsPath := url.QueryEscape("/vl/test?ed=2560")
+	uri := "vless://11111111-2222-3333-4444-555555555555@cf.ueky.cn:" + port +
+		"?encryption=none&security=tls&type=ws&host=cf.ueky.cn&sni=cf.ueky.cn&allowInsecure=1&path=" + wsPath + "#BPB"
+
+	ob, err := New(uri)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	conn, err := ob.DialContext(context.Background(), "tcp", "example.com:80")
+	if err != nil {
+		t.Fatalf("DialContext failed: %v", err)
+	}
+	defer conn.Close()
+
+	payload := []byte("PING-CFIP")
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("ReadFull failed: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("echo mismatch: %q", got)
+	}
+	dialAddr, cfOpt := ob.DialInfo()
+	if !cfOpt || dialAddr != "127.0.0.1:"+port {
+		t.Fatalf("DialInfo = (%q, %v), want (127.0.0.1:%s, true)", dialAddr, cfOpt, port)
+	}
+	if h, _ := gotHost.Load().(string); h != "cf.ueky.cn" {
+		t.Fatalf("HTTP Host = %q, want cf.ueky.cn", h)
+	}
+	if sni, _ := gotSNI.Load().(string); sni != "cf.ueky.cn" {
+		t.Fatalf("TLS SNI = %q, want cf.ueky.cn", sni)
+	}
+	if mr.success.Load() < 1 {
+		t.Fatalf("expected ReportSuccess to be called")
 	}
 }
