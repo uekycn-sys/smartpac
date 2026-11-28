@@ -6,6 +6,7 @@ config.json
 .smart-pac-data.json
 .cf-optimal-ips.json
 *.tmp
+*.log
 
 # Build outputs
 /dist/

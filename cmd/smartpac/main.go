@@ -4,10 +4,13 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -41,6 +44,11 @@ func (m *multiStringFlag) Set(val string) error {
 }
 
 func main() {
+	defaultLogFile := ""
+	if runtime.GOOS == "windows" {
+		defaultLogFile = "smartpac.log"
+	}
+
 	var (
 		configPath  string
 		proxyListen string
@@ -48,6 +56,7 @@ func main() {
 		pacListen   string
 		pacFile     string
 		dataFile    string
+		logFile     string
 		initPAC     bool
 		showVersion bool
 		uris        multiStringFlag
@@ -60,6 +69,7 @@ func main() {
 	flag.StringVar(&pacListen, "pac-listen", "", "Smart PAC learner + PAC HTTP + Dashboard listen address (default 127.0.0.1:1181)")
 	flag.StringVar(&pacFile, "pac-file", "", "Generated ES5 PAC file path (default 1180.pac.txt)")
 	flag.StringVar(&dataFile, "data-file", "", "Smart PAC state JSON file path (default .smart-pac-data.json)")
+	flag.StringVar(&logFile, "log-file", defaultLogFile, "Optional log file path (defaults to smartpac.log on Windows)")
 	flag.BoolVar(&initPAC, "init-pac", false, "Generate baseline PAC file and exit")
 	flag.BoolVar(&showVersion, "version", false, "Print version and supported outbound protocols")
 	flag.Parse()
@@ -73,8 +83,16 @@ func main() {
 	if resolvedCfgPath == "" {
 		if _, err := os.Stat("config.json"); err == nil {
 			resolvedCfgPath = "config.json"
+		} else if exePath, err := os.Executable(); err == nil {
+			exeDir := filepath.Dir(exePath)
+			if _, err := os.Stat(filepath.Join(exeDir, "config.json")); err == nil {
+				_ = os.Chdir(exeDir)
+				resolvedCfgPath = "config.json"
+			}
 		}
 	}
+
+	logOut := setupLogging(logFile)
 
 	cfg, err := config.Load(resolvedCfgPath)
 	if err != nil {
@@ -203,7 +221,7 @@ func main() {
 		}
 	}()
 
-	printBanner(cfg, mgr)
+	printBanner(logOut, cfg, mgr)
 
 	select {
 	case <-ctx.Done():
@@ -220,7 +238,25 @@ func main() {
 	}
 }
 
-func printBanner(cfg *config.Config, mgr *outbound.Manager) {
+func setupLogging(logFile string) io.Writer {
+	if strings.TrimSpace(logFile) == "" {
+		return os.Stdout
+	}
+	const maxLogBytes = 5 * 1024 * 1024
+	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	if info, err := os.Stat(logFile); err == nil && info.Size() > maxLogBytes {
+		flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	}
+	f, err := os.OpenFile(logFile, flags, 0o644)
+	if err != nil {
+		return os.Stdout
+	}
+	w := io.MultiWriter(os.Stderr, f)
+	log.SetOutput(w)
+	return io.MultiWriter(os.Stdout, f)
+}
+
+func printBanner(w io.Writer, cfg *config.Config, mgr *outbound.Manager) {
 	activeLabel := "(none — direct/add nodes in dashboard)"
 	if info, ok := mgr.ActiveInfo(); ok {
 		activeLabel = fmt.Sprintf("%s [%s -> %s]", info.Name, strings.ToUpper(info.Protocol), info.Address)
@@ -228,13 +264,13 @@ func printBanner(cfg *config.Config, mgr *outbound.Manager) {
 	lnHost, lnPort := config.SplitHostPortOrDefault(cfg.PACListen, "127.0.0.1", "1181")
 	pacBase := net.JoinHostPort(lnHost, lnPort)
 
-	fmt.Printf("smartpac v%s started\n", version)
-	fmt.Printf("  Active Outbound : %s (total nodes: %d)\n", activeLabel, len(mgr.List()))
-	fmt.Printf("  Local Proxy     : %s (SOCKS5 / HTTP / HTTPS CONNECT)\n", cfg.ProxyListen)
+	fmt.Fprintf(w, "smartpac v%s started\n", version)
+	fmt.Fprintf(w, "  Active Outbound : %s (total nodes: %d)\n", activeLabel, len(mgr.List()))
+	fmt.Fprintf(w, "  Local Proxy     : %s (SOCKS5 / HTTP / HTTPS CONNECT)\n", cfg.ProxyListen)
 	if cfg.HTTPSListen != "" {
-		fmt.Printf("  HTTPS TLS Proxy : %s (HTTPS TLS proxy)\n", cfg.HTTPSListen)
+		fmt.Fprintf(w, "  HTTPS TLS Proxy : %s (HTTPS TLS proxy)\n", cfg.HTTPSListen)
 	}
-	fmt.Printf("  Smart PAC Proxy : %s (Self-learning HTTP/HTTPS/SOCKS5)\n", cfg.PACListen)
-	fmt.Printf("  PAC URL         : http://%s/1180.pac.txt (file: %s)\n", pacBase, cfg.PACFile)
-	fmt.Printf("  Web Dashboard   : http://%s/\n", pacBase)
+	fmt.Fprintf(w, "  Smart PAC Proxy : %s (Self-learning HTTP/HTTPS/SOCKS5)\n", cfg.PACListen)
+	fmt.Fprintf(w, "  PAC URL         : http://%s/1180.pac.txt (file: %s)\n", pacBase, cfg.PACFile)
+	fmt.Fprintf(w, "  Web Dashboard   : http://%s/\n", pacBase)
 }
