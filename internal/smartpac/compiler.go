@@ -35,7 +35,7 @@ func BuildPACContent(store *Store, opts PACOptions) string {
 	}
 	upPort := opts.UpstreamPort
 	if upPort == "" {
-		upPort = "1080"
+		upPort = "1180"
 	}
 	lnHost := opts.ListenHost
 	if lnHost == "" {
@@ -43,7 +43,7 @@ func BuildPACContent(store *Store, opts PACOptions) string {
 	}
 	lnPort := opts.ListenPort
 	if lnPort == "" {
-		lnPort = "1082"
+		lnPort = "1181"
 	}
 
 	directComSet := toSet(SeedRules.SeedDirectCom)

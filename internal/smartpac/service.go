@@ -90,8 +90,8 @@ type Service struct {
 
 // NewService constructs a Smart PAC Service.
 func NewService(cfg *config.Config, mgr *outbound.Manager) *Service {
-	upHost, upPort := config.SplitHostPortOrDefault(cfg.ProxyListen, "127.0.0.1", "1080")
-	lnHost, lnPort := config.SplitHostPortOrDefault(cfg.PACListen, "127.0.0.1", "1082")
+	upHost, upPort := config.SplitHostPortOrDefault(cfg.ProxyListen, "127.0.0.1", "1180")
+	lnHost, lnPort := config.SplitHostPortOrDefault(cfg.PACListen, "127.0.0.1", "1181")
 
 	s := &Service{
 		cfg:       cfg,
@@ -199,7 +199,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.URL.Path {
-	case "/1080.pac.txt", "/pac":
+	case "/1180.pac.txt", "/pac":
 		if r.Method != http.MethodGet {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return

@@ -75,10 +75,10 @@ func TestEvaluateRoute(t *testing.T) {
 func TestBuildPACContentAndServiceAPI(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Default()
-	cfg.PACFile = filepath.Join(dir, "1080.pac.txt")
+	cfg.PACFile = filepath.Join(dir, "1180.pac.txt")
 	cfg.DataFile = filepath.Join(dir, ".smart-pac-data.json")
-	cfg.ProxyListen = "127.0.0.1:1080"
-	cfg.PACListen = "127.0.0.1:1082"
+	cfg.ProxyListen = "127.0.0.1:1180"
+	cfg.PACListen = "127.0.0.1:1181"
 
 	svc := NewService(cfg, nil)
 	defer svc.Close()
@@ -100,16 +100,16 @@ func TestBuildPACContentAndServiceAPI(t *testing.T) {
 	}
 
 	// Fetch PAC
-	req = httptest.NewRequest(http.MethodGet, "/1080.pac.txt", nil)
+	req = httptest.NewRequest(http.MethodGet, "/1180.pac.txt", nil)
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /1080.pac.txt status = %d", rec.Code)
+		t.Fatalf("GET /1180.pac.txt status = %d", rec.Code)
 	}
 	pacBody := rec.Body.String()
 	for _, needle := range []string{
-		`var UPSTREAM = "SOCKS5 127.0.0.1:1080;`,
-		`var LEARNER = "PROXY 127.0.0.1:1082;`,
+		`var UPSTREAM = "SOCKS5 127.0.0.1:1180;`,
+		`var LEARNER = "PROXY 127.0.0.1:1181;`,
 		`"baidu.com": 1`,
 		`function FindProxyForURL(url, host)`,
 	} {

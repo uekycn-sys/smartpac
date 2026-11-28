@@ -52,10 +52,10 @@ func main() {
 
 	flag.StringVar(&configPath, "c", "", "Path to JSON config file (defaults to config.json if present)")
 	flag.Var(&uris, "u", "Outbound proxy URI (repeatable, e.g. vless://... or hysteria2://...)")
-	flag.StringVar(&proxyListen, "proxy-listen", "", "Local SOCKS5/HTTP/HTTPS-CONNECT mixed proxy listen address (default 127.0.0.1:1080)")
-	flag.StringVar(&httpsListen, "https-listen", "", "Optional local TLS-wrapped HTTPS proxy listen address (e.g. 127.0.0.1:1081)")
-	flag.StringVar(&pacListen, "pac-listen", "", "Smart PAC learner + PAC HTTP + Dashboard listen address (default 127.0.0.1:1082)")
-	flag.StringVar(&pacFile, "pac-file", "", "Generated ES5 PAC file path (default 1080.pac.txt)")
+	flag.StringVar(&proxyListen, "proxy-listen", "", "Local SOCKS5/HTTP/HTTPS-CONNECT mixed proxy listen address (default 127.0.0.1:1180)")
+	flag.StringVar(&httpsListen, "https-listen", "", "Optional local TLS-wrapped HTTPS proxy listen address (e.g. 127.0.0.1:1182)")
+	flag.StringVar(&pacListen, "pac-listen", "", "Smart PAC learner + PAC HTTP + Dashboard listen address (default 127.0.0.1:1181)")
+	flag.StringVar(&pacFile, "pac-file", "", "Generated ES5 PAC file path (default 1180.pac.txt)")
 	flag.StringVar(&dataFile, "data-file", "", "Smart PAC state JSON file path (default .smart-pac-data.json)")
 	flag.BoolVar(&initPAC, "init-pac", false, "Generate baseline PAC file and exit")
 	flag.BoolVar(&showVersion, "version", false, "Print version and supported outbound protocols")
@@ -98,8 +98,8 @@ func main() {
 	}
 
 	if initPAC {
-		upHost, upPort := config.SplitHostPortOrDefault(cfg.ProxyListen, "127.0.0.1", "1080")
-		lnHost, lnPort := config.SplitHostPortOrDefault(cfg.PACListen, "127.0.0.1", "1082")
+		upHost, upPort := config.SplitHostPortOrDefault(cfg.ProxyListen, "127.0.0.1", "1180")
+		lnHost, lnPort := config.SplitHostPortOrDefault(cfg.PACListen, "127.0.0.1", "1181")
 		store := smartpac.LoadStore(cfg.DataFile)
 		pacText := smartpac.BuildPACContent(store, smartpac.PACOptions{
 			UpstreamHost: upHost,
@@ -187,7 +187,7 @@ func printBanner(cfg *config.Config, mgr *outbound.Manager) {
 	if info, ok := mgr.ActiveInfo(); ok {
 		activeLabel = fmt.Sprintf("%s [%s -> %s]", info.Name, strings.ToUpper(info.Protocol), info.Address)
 	}
-	lnHost, lnPort := config.SplitHostPortOrDefault(cfg.PACListen, "127.0.0.1", "1082")
+	lnHost, lnPort := config.SplitHostPortOrDefault(cfg.PACListen, "127.0.0.1", "1181")
 	pacBase := net.JoinHostPort(lnHost, lnPort)
 
 	fmt.Printf("smartpac v%s started\n", version)
@@ -197,6 +197,6 @@ func printBanner(cfg *config.Config, mgr *outbound.Manager) {
 		fmt.Printf("  HTTPS TLS Proxy : %s (HTTPS TLS proxy)\n", cfg.HTTPSListen)
 	}
 	fmt.Printf("  Smart PAC Proxy : %s (Self-learning HTTP/HTTPS/SOCKS5)\n", cfg.PACListen)
-	fmt.Printf("  PAC URL         : http://%s/1080.pac.txt (file: %s)\n", pacBase, cfg.PACFile)
+	fmt.Printf("  PAC URL         : http://%s/1180.pac.txt (file: %s)\n", pacBase, cfg.PACFile)
 	fmt.Printf("  Web Dashboard   : http://%s/\n", pacBase)
 }

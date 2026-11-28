@@ -1,8 +1,8 @@
 {
-  "proxyListen": "127.0.0.1:1080",
+  "proxyListen": "127.0.0.1:1180",
   "httpsListen": "",
-  "pacListen": "127.0.0.1:1082",
-  "pacFile": "1080.pac.txt",
+  "pacListen": "127.0.0.1:1181",
+  "pacFile": "1180.pac.txt",
   "dataFile": ".smart-pac-data.json",
   "directTimeoutMs": 3000,
   "proxyTimeoutMs": 4000,

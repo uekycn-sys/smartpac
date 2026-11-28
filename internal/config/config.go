@@ -35,10 +35,10 @@ type Config struct {
 // Default returns a Config populated with sensible defaults compatible with smart-pac.js.
 func Default() *Config {
 	return &Config{
-		ProxyListen:              "127.0.0.1:1080",
+		ProxyListen:              "127.0.0.1:1180",
 		HTTPSListen:              "",
-		PACListen:                "127.0.0.1:1082",
-		PACFile:                  "1080.pac.txt",
+		PACListen:                "127.0.0.1:1181",
+		PACFile:                  "1180.pac.txt",
 		DataFile:                 ".smart-pac-data.json",
 		DirectTimeoutMs:          3000,
 		ProxyTimeoutMs:           4000,
@@ -175,7 +175,7 @@ func splitEnvHostPort(hostKey, portKey, fallback string) (string, string, bool) 
 	}
 	fh, fp, err := net.SplitHostPort(fallback)
 	if err != nil {
-		fh, fp = "127.0.0.1", "1080"
+		fh, fp = "127.0.0.1", "1180"
 	}
 	if eh != "" {
 		fh = eh

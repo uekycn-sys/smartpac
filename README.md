@@ -10,11 +10,11 @@ Cross-platform Go proxy client (**Windows / macOS / Linux**) supporting **VLESS 
   - `direct://` — Direct TCP outbound.
   - Modular `internal/outbound` registry makes adding new protocols (`trojan`, `shadowsocks`, `vmess`, etc.) straightforward.
 - **Local Inbound Protocols**:
-  - **Mixed Proxy (`127.0.0.1:1080`)**: Single port serving **SOCKS5** (RFC 1928, remote domain resolution), **HTTP** proxy, and **HTTPS CONNECT** tunnel.
-  - **HTTPS TLS Proxy (optional `--https-listen 127.0.0.1:1081`)**: TLS-wrapped HTTPS proxy listener with custom or auto-generated ECDSA certificate.
-  - **Smart PAC Learner + PAC Server + Dashboard (`127.0.0.1:1082`)**: Serves `http://127.0.0.1:1082/1080.pac.txt` and Web UI `http://127.0.0.1:1082/`, while acting as the fallback learner proxy for unknown `.com` domains.
+  - **Mixed Proxy (`127.0.0.1:1180`)**: Single port serving **SOCKS5** (RFC 1928, remote domain resolution), **HTTP** proxy, and **HTTPS CONNECT** tunnel.
+  - **HTTPS TLS Proxy (optional `--https-listen 127.0.0.1:1182`)**: TLS-wrapped HTTPS proxy listener with custom or auto-generated ECDSA certificate.
+  - **Smart PAC Learner + PAC Server + Dashboard (`127.0.0.1:1181`)**: Serves `http://127.0.0.1:1181/1180.pac.txt` and Web UI `http://127.0.0.1:1181/`, while acting as the fallback learner proxy for unknown `.com` domains.
 - **Self-Learning Smart PAC Engine**:
-  - Strict ES5 `FindProxyForURL(url, host)` compiler (`1080.pac.txt`) with zero blocking DNS calls.
+  - Strict ES5 `FindProxyForURL(url, host)` compiler (`1180.pac.txt`) with zero blocking DNS calls.
   - L0-L4 classification (LAN/loopback -> `DIRECT`, public IP -> `UPSTREAM`, `.cn` & seed domains -> `DIRECT`, unknown `.com` -> `LEARNER`, other TLDs -> `UPSTREAM`).
   - Dual-channel TLS + HTTP `HEAD` prober (`Direct` vs `Proxy` via active outbound) with gray-zone hysteresis and 2-consecutive-result debounce.
   - Periodic background recheck scanner + Web UI to switch/test/add/remove outbound nodes and lock/recheck domains.
@@ -49,11 +49,11 @@ go run ./cmd/smartpac --init-pac
 
 | Endpoint | Default | Purpose |
 | --- | --- | --- |
-| Mixed Proxy | `127.0.0.1:1080` | SOCKS5, HTTP proxy, and HTTPS `CONNECT` tunnel |
-| HTTPS TLS Proxy | *(disabled)* | Enable with `--https-listen 127.0.0.1:1081` |
-| Smart PAC Learner | `127.0.0.1:1082` | Learning HTTP/HTTPS/SOCKS5 proxy for unlearned `.com` |
-| PAC File URL | `http://127.0.0.1:1082/1080.pac.txt` | System PAC auto-config URL |
-| Web Dashboard | `http://127.0.0.1:1082/` | Node switcher, latency test, domain lock & recheck UI |
+| Mixed Proxy | `127.0.0.1:1180` | SOCKS5, HTTP proxy, and HTTPS `CONNECT` tunnel |
+| HTTPS TLS Proxy | *(disabled)* | Enable with `--https-listen 127.0.0.1:1182` |
+| Smart PAC Learner | `127.0.0.1:1181` | Learning HTTP/HTTPS/SOCKS5 proxy for unlearned `.com` |
+| PAC File URL | `http://127.0.0.1:1181/1180.pac.txt` | System PAC auto-config URL |
+| Web Dashboard | `http://127.0.0.1:1181/` | Node switcher, latency test, domain lock & recheck UI |
 
 ## Cross-Platform Build
 
