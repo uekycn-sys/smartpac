@@ -16,11 +16,26 @@ import (
 
 var reHTTPStatusLine = regexp.MustCompile(`(?i)^HTTP/\d\.\d\s+\d{3}\b`)
 
+const (
+	DefaultDirectFastMs          int64 = 350
+	DefaultDirectBorderlineMaxMs int64 = 600
+	DefaultDirectSlowProxyMs     int64 = 800
+	DefaultStabilityTriggerMs    int64 = 400
+	DefaultStabilityExtraSamples       = 2
+)
+
 // ProbeResult holds the outcome and elapsed milliseconds of a single-channel TLS+HTTP probe.
 type ProbeResult struct {
-	OK    bool
-	Ms    *int64
-	Error string
+	OK       bool
+	Ms       *int64
+	Error    string
+	Unstable bool
+}
+
+// EvaluateOptions customizes route evaluation thresholds and debounce behavior.
+type EvaluateOptions struct {
+	ForceImmediate        bool
+	DirectSlowThresholdMs int64
 }
 
 // Verdict represents the output of EvaluateRoute's judgment and debounce logic.
@@ -93,7 +108,10 @@ func ProbeProxyTLS(ctx context.Context, dialProxy inbound.DialFunc, targetHost s
 	return probeTLSOverDial(ctx, dialProxy, targetHost, timeout)
 }
 
-// RunDualChannelProbe runs direct and proxy TLS probes concurrently, falling back to rootHost if both fail.
+type singleProber func(ctx context.Context, targetHost string, timeout time.Duration) ProbeResult
+
+// RunDualChannelProbe runs direct and proxy TLS probes concurrently, with multi-sample stability
+// and root-host checks for slow direct responses.
 func RunDualChannelProbe(
 	ctx context.Context,
 	dialProxy inbound.DialFunc,
@@ -101,6 +119,28 @@ func RunDualChannelProbe(
 	rootHost string,
 	directTimeout time.Duration,
 	proxyTimeout time.Duration,
+) (directRes ProbeResult, proxyRes ProbeResult) {
+	return runDualChannelProbeWithProbers(
+		ctx,
+		probeHost,
+		rootHost,
+		directTimeout,
+		proxyTimeout,
+		ProbeDirectTLS,
+		func(c context.Context, target string, to time.Duration) ProbeResult {
+			return ProbeProxyTLS(c, dialProxy, target, to)
+		},
+	)
+}
+
+func runDualChannelProbeWithProbers(
+	ctx context.Context,
+	probeHost string,
+	rootHost string,
+	directTimeout time.Duration,
+	proxyTimeout time.Duration,
+	directFn singleProber,
+	proxyFn singleProber,
 ) (directRes ProbeResult, proxyRes ProbeResult) {
 	primary := probeHost
 	if primary == "" {
@@ -113,26 +153,78 @@ func RunDualChannelProbe(
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			dRes = ProbeDirectTLS(ctx, target, directTimeout)
+			dRes = directFn(ctx, target, directTimeout)
 		}()
 		go func() {
 			defer wg.Done()
-			pRes = ProbeProxyTLS(ctx, dialProxy, target, proxyTimeout)
+			pRes = proxyFn(ctx, target, proxyTimeout)
 		}()
 		wg.Wait()
 		return dRes, pRes
 	}
 
+	checkedTarget := primary
 	directRes, proxyRes = runPair(primary)
 	if !directRes.OK && !proxyRes.OK && rootHost != "" && primary != rootHost {
+		checkedTarget = rootHost
 		directRes, proxyRes = runPair(rootHost)
 	}
+
+	// Step B: Multi-sample direct stability verification when direct latency > 400ms.
+	if directRes.OK && directRes.Ms != nil && *directRes.Ms > DefaultStabilityTriggerMs {
+		worstMs := *directRes.Ms
+		for i := 0; i < DefaultStabilityExtraSamples; i++ {
+			if ctx.Err() != nil {
+				break
+			}
+			extra := directFn(ctx, checkedTarget, directTimeout)
+			if !extra.OK || extra.Ms == nil {
+				directRes.Unstable = true
+				if extra.Error != "" {
+					directRes.Error = extra.Error
+				}
+				break
+			}
+			if *extra.Ms > worstMs {
+				worstMs = *extra.Ms
+			}
+		}
+		directRes.Ms = &worstMs
+	}
+
+	// Step C: Root-host worst-case verification when probing a non-www subdomain with slow direct latency.
+	if rootHost != "" && checkedTarget != rootHost && checkedTarget != "www."+rootHost &&
+		directRes.OK && !directRes.Unstable && proxyRes.OK &&
+		directRes.Ms != nil && *directRes.Ms > DefaultStabilityTriggerMs {
+		rootDirect, rootProxy := runPair(rootHost)
+		if rootProxy.OK {
+			if !rootDirect.OK || rootDirect.Ms == nil {
+				directRes.Unstable = true
+				if rootDirect.Error != "" {
+					directRes.Error = rootDirect.Error
+				}
+			} else if *rootDirect.Ms > *directRes.Ms {
+				worst := *rootDirect.Ms
+				directRes.Ms = &worst
+			}
+		}
+	}
+
 	return directRes, proxyRes
 }
 
-// EvaluateRoute computes the next routing state and debounce transition from dual-channel probe results.
-// Matches smart-pac.js evaluateRoute() logic exactly.
+// EvaluateRoute computes the next routing state and debounce transition using default options.
 func EvaluateRoute(existing *DomainEntry, directRes, proxyRes ProbeResult) Verdict {
+	return EvaluateRouteWithOptions(existing, directRes, proxyRes, EvaluateOptions{})
+}
+
+// EvaluateRouteWithOptions computes the next routing state with configurable thresholds and force-immediate mode.
+func EvaluateRouteWithOptions(existing *DomainEntry, directRes, proxyRes ProbeResult, opts EvaluateOptions) Verdict {
+	slowThreshold := opts.DirectSlowThresholdMs
+	if slowThreshold <= 0 {
+		slowThreshold = DefaultDirectSlowProxyMs
+	}
+
 	var prevRoute string
 	var prevPending string
 	prevFailStreak := 0
@@ -150,11 +242,11 @@ func EvaluateRoute(existing *DomainEntry, directRes, proxyRes ProbeResult) Verdi
 	proxyOK := proxyRes.OK && proxyRes.Ms != nil
 
 	var directMs, proxyMs *int64
-	if directOK {
+	if directRes.Ms != nil {
 		v := *directRes.Ms
 		directMs = &v
 	}
-	if proxyOK {
+	if proxyRes.Ms != nil {
 		v := *proxyRes.Ms
 		proxyMs = &v
 	}
@@ -175,8 +267,8 @@ func EvaluateRoute(existing *DomainEntry, directRes, proxyRes ProbeResult) Verdi
 		}
 	}
 
-	// 2. Single-side failure -> immediate switch
-	if !directOK && proxyOK {
+	// 2. Direct failed or unstable while proxy succeeded -> immediate PROXY
+	if (!directOK || directRes.Unstable) && proxyOK {
 		return Verdict{
 			Route:        "PROXY",
 			PendingRoute: nil,
@@ -186,29 +278,52 @@ func EvaluateRoute(existing *DomainEntry, directRes, proxyRes ProbeResult) Verdi
 			ProxyMs:      proxyMs,
 		}
 	}
-	if directOK && !proxyOK {
+
+	// 3. Direct succeeded & stable while proxy failed -> only allow fast/medium direct; guard slow overseas hosts
+	if directOK && !directRes.Unstable && !proxyOK {
+		if *directMs <= DefaultDirectBorderlineMaxMs {
+			return Verdict{
+				Route:        "DIRECT",
+				PendingRoute: nil,
+				FailStreak:   0,
+				Changed:      prevRoute != "DIRECT",
+				DirectMs:     directMs,
+				ProxyMs:      proxyMs,
+			}
+		}
+		nextRoute := prevRoute
+		if nextRoute == "" {
+			nextRoute = "PROXY"
+		}
 		return Verdict{
-			Route:        "DIRECT",
+			Route:        nextRoute,
 			PendingRoute: nil,
-			FailStreak:   0,
-			Changed:      prevRoute != "DIRECT",
+			FailStreak:   prevFailStreak + 1,
+			Changed:      prevRoute != nextRoute,
 			DirectMs:     directMs,
 			ProxyMs:      proxyMs,
 		}
 	}
 
-	// 3. Both succeeded -> evaluate latency thresholds & gray zone
+	// 4. Both succeeded and direct is stable -> evaluate strict-DIRECT / wide-PROXY thresholds
 	dMs := *directMs
 	pMs := *proxyMs
 	var candidate string
-	if dMs <= 200 && float64(dMs) <= float64(pMs)*1.25 {
+	fastToProxy := false
+
+	if dMs >= slowThreshold {
+		candidate = "PROXY"
+		fastToProxy = true
+	} else if dMs <= DefaultDirectFastMs && float64(dMs) <= float64(pMs)*1.25 {
 		candidate = "DIRECT"
-	} else if dMs > 400 && float64(pMs) < float64(dMs)*0.75 {
+	} else if dMs <= DefaultDirectBorderlineMaxMs && float64(pMs) >= float64(dMs)*2.0 {
+		candidate = "DIRECT"
+	} else if dMs > DefaultDirectFastMs && float64(pMs) < float64(dMs)*0.85 {
 		candidate = "PROXY"
 	} else {
 		if prevRoute != "" {
 			candidate = prevRoute
-		} else if dMs <= pMs {
+		} else if dMs <= DefaultDirectBorderlineMaxMs && dMs <= pMs {
 			candidate = "DIRECT"
 		} else {
 			candidate = "PROXY"
@@ -239,8 +354,8 @@ func EvaluateRoute(existing *DomainEntry, directRes, proxyRes ProbeResult) Verdi
 		}
 	}
 
-	// Opposite conclusion on dual-success -> require 2 consecutive opposite results
-	if prevPending == candidate {
+	// Asymmetric transition: immediate on force recheck, slow-direct->PROXY, or 2nd consecutive confirmation
+	if opts.ForceImmediate || (candidate == "PROXY" && fastToProxy) || prevPending == candidate {
 		return Verdict{
 			Route:        candidate,
 			PendingRoute: nil,

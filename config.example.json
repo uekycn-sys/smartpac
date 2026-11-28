@@ -8,6 +8,9 @@
   "proxyTimeoutMs": 4000,
   "probeConcurrency": 3,
   "pacDebounceMs": 2000,
+  "recheckScanIntervalHours": 2,
+  "recheckSlowAgeHours": 12,
+  "directSlowThresholdMs": 800,
   "activeNode": "BPB-Example",
   "cfOptimize": {
     "enabled": true,

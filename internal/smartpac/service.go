@@ -76,19 +76,20 @@ type Service struct {
 	cfipMgr   *cfip.Manager
 	pacOpts   PACOptions
 
-	mu          sync.Mutex
-	store       *Store
-	probeQueue  []probeJob
-	queuedSet   map[string]struct{}
-	activeSet   map[string]struct{}
-	pacTimer    *time.Timer
-	saveTimer   *time.Timer
-	stopped     bool
-	stopCh      chan struct{}
-	stopOnce    sync.Once
-	directDial  *net.Dialer
-	proxyHandlr *httpproxy.Handler
-	mixedSrv    *mixed.Server
+	mu                  sync.Mutex
+	store               *Store
+	probeQueue          []probeJob
+	queuedSet           map[string]struct{}
+	activeSet           map[string]struct{}
+	pacTimer            *time.Timer
+	saveTimer           *time.Timer
+	pendingConfirmDelay time.Duration
+	stopped             bool
+	stopCh              chan struct{}
+	stopOnce            sync.Once
+	directDial          *net.Dialer
+	proxyHandlr         *httpproxy.Handler
+	mixedSrv            *mixed.Server
 }
 
 // NewService constructs a Smart PAC Service.
@@ -105,11 +106,12 @@ func NewService(cfg *config.Config, mgr *outbound.Manager) *Service {
 			ListenHost:   lnHost,
 			ListenPort:   lnPort,
 		},
-		store:      LoadStore(cfg.DataFile),
-		queuedSet:  make(map[string]struct{}),
-		activeSet:  make(map[string]struct{}),
-		stopCh:     make(chan struct{}),
-		directDial: &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second},
+		store:               LoadStore(cfg.DataFile),
+		queuedSet:           make(map[string]struct{}),
+		activeSet:           make(map[string]struct{}),
+		pendingConfirmDelay: 15 * time.Second,
+		stopCh:              make(chan struct{}),
+		directDial:          &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second},
 	}
 
 	var auth *httpproxy.Auth
@@ -191,7 +193,7 @@ func (s *Service) Close() error {
 func (s *Service) recheckLoop() {
 	interval := time.Duration(s.cfg.RecheckScanIntervalHours) * time.Hour
 	if interval <= 0 {
-		interval = 6 * time.Hour
+		interval = 2 * time.Hour
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -246,6 +248,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleAPIRecheck(w, r)
+	case "/api/recheck-slow":
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleAPIRecheckSlow(w)
 	case "/api/rebuild":
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -381,6 +389,48 @@ func (s *Service) handleAPIRecheck(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "domain": root, "queued": queued})
+}
+
+func (s *Service) handleAPIRecheckSlow(w http.ResponseWriter) {
+	queued := s.RecheckSlowDirectDomains()
+	if queued == nil {
+		queued = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"queued":  len(queued),
+		"domains": queued,
+	})
+}
+
+// RecheckSlowDirectDomains queues unlocked slow DIRECT or pending-flip .com domains for immediate forced re-probing.
+func (s *Service) RecheckSlowDirectDomains() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var targets []string
+	for domain, entry := range s.store.Domains {
+		if entry == nil || entry.Locked {
+			continue
+		}
+		if _, isSeed := seedDirectComSet[domain]; isSeed || !strings.HasSuffix(domain, ".com") {
+			continue
+		}
+		hasPending := entry.PendingRoute != nil && *entry.PendingRoute != ""
+		isSlowDirect := entry.Route != nil && *entry.Route == "DIRECT" && (entry.DirectMs == nil || *entry.DirectMs > 500)
+		if hasPending || isSlowDirect {
+			targets = append(targets, domain)
+		}
+	}
+	sort.Strings(targets)
+
+	var queued []string
+	for _, domain := range targets {
+		if s.enqueueProbeLocked(domain, true) {
+			queued = append(queued, domain)
+		}
+	}
+	return queued
 }
 
 func (s *Service) handleAPIRebuild(w http.ResponseWriter) {
@@ -590,7 +640,9 @@ func (s *Service) HandleProxyVisit(rawHost string) string {
 	}
 
 	entry.LastSeen = strPtr(nowISO)
-	if entry.ProbeHost == "" || (entry.ProbeHost == root && info.Host != root) {
+	if entry.ProbeHost == "" {
+		entry.ProbeHost = info.Host
+	} else if (info.Host == root || info.Host == "www."+root) && entry.ProbeHost != root && entry.ProbeHost != "www."+root {
 		entry.ProbeHost = info.Host
 	}
 	s.scheduleStoreSaveLocked()
@@ -754,7 +806,10 @@ func (s *Service) processProbeJob(job probeJob) {
 	if current == nil {
 		current = existing
 	}
-	verdict := EvaluateRoute(current, directRes, proxyRes)
+	verdict := EvaluateRouteWithOptions(current, directRes, proxyRes, EvaluateOptions{
+		ForceImmediate:        job.force,
+		DirectSlowThresholdMs: int64(s.cfg.DirectSlowThresholdMs),
+	})
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 
 	keepLocked := current.Locked
@@ -788,9 +843,25 @@ func (s *Service) processProbeJob(job probeJob) {
 	if !keepLocked && verdict.Changed {
 		s.schedulePACRebuildLocked()
 	}
+	if !keepLocked && nextPending != nil && *nextPending != "" {
+		delay := s.pendingConfirmDelay
+		if delay <= 0 {
+			delay = 15 * time.Second
+		}
+		domain := job.root
+		time.AfterFunc(delay, func() {
+			s.mu.Lock()
+			if !s.stopped {
+				if entry := s.store.Domains[domain]; entry != nil && !entry.Locked && entry.PendingRoute != nil && *entry.PendingRoute != "" {
+					s.enqueueProbeLocked(domain, false)
+				}
+			}
+			s.mu.Unlock()
+		})
+	}
 }
 
-// RunPeriodicRecheckScan schedules stale or previously failed domains for re-probing.
+// RunPeriodicRecheckScan schedules stale, pending-flip, slow-direct, or previously failed domains for re-probing.
 func (s *Service) RunPeriodicRecheckScan() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -798,10 +869,15 @@ func (s *Service) RunPeriodicRecheckScan() int {
 	now := time.Now()
 	normalAge := time.Duration(s.cfg.RecheckNormalAgeDays) * 24 * time.Hour
 	failedAge := time.Duration(s.cfg.RecheckFailedAgeHours) * time.Hour
+	slowAge := time.Duration(s.cfg.RecheckSlowAgeHours) * time.Hour
+	if slowAge <= 0 {
+		slowAge = 12 * time.Hour
+	}
 
 	type candidate struct {
-		domain string
-		age    time.Duration
+		domain   string
+		priority bool
+		age      time.Duration
 	}
 	var candidates []candidate
 
@@ -826,15 +902,26 @@ func (s *Service) RunPeriodicRecheckScan() int {
 			age = 1000 * 24 * time.Hour
 		}
 
+		needPending := entry.PendingRoute != nil && *entry.PendingRoute != ""
 		needMissing := entry.Route == nil || *entry.Route == "" || entry.LastChecked == nil
 		needFail := entry.FailStreak > 0 && age > failedAge
+		needSlowDirect := entry.Route != nil && *entry.Route == "DIRECT" &&
+			(entry.DirectMs == nil || *entry.DirectMs > DefaultStabilityTriggerMs) &&
+			age > slowAge
 		needAge := age > normalAge
-		if needMissing || needFail || needAge {
-			candidates = append(candidates, candidate{domain: domain, age: age})
+		if needPending || needMissing || needFail || needSlowDirect || needAge {
+			candidates = append(candidates, candidate{
+				domain:   domain,
+				priority: needPending || needMissing,
+				age:      age,
+			})
 		}
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].priority != candidates[j].priority {
+			return candidates[i].priority
+		}
 		return candidates[i].age > candidates[j].age
 	})
 	if len(candidates) > s.cfg.RecheckBatchLimit {

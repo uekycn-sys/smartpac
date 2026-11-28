@@ -74,6 +74,7 @@
     </div>
     <div class="actions">
       <a class="btn" href="/1180.pac.txt" target="_blank">查看 1180.pac.txt</a>
+      <button class="btn" onclick="recheckSlowDomains()">复检慢速直连</button>
       <button class="btn btn-primary" onclick="rebuildPac()">一键重新编译 PAC</button>
     </div>
   </header>
@@ -262,6 +263,14 @@ async function recheckDomain(domain) {
   } catch (e) { showToast(e.message); }
 }
 
+async function recheckSlowDomains() {
+  try {
+    const r = await api('/api/recheck-slow', {});
+    showToast(r.queued > 0 ? '已将 ' + r.queued + ' 个慢速直连/待确认域名加入复检队列' : '暂无需要复检的慢速直连域名');
+    await refresh();
+  } catch (e) { showToast(e.message); }
+}
+
 async function rebuildPac() {
   try {
     const r = await api('/api/rebuild', {});
@@ -369,12 +378,13 @@ function renderTable() {
   tbody.innerHTML = rows.map(item => {
     const cls = item.status === 'DIRECT' ? 'b-direct' : (item.status === 'PROXY' ? 'b-proxy' : 'b-probing');
     const lockTag = item.locked ? '<span class="badge b-lock">LOCK</span>' : '';
+    const pendingTag = item.pendingRoute ? '<span class="badge b-probing" style="margin-left:4px">待切 ' + esc(item.pendingRoute) + '</span>' : '';
     const unlockBtn = item.locked
       ? '<button class="btn btn-sm" onclick="lockDomain(\'' + esc(item.domain) + '\', \'' + esc(item.route || 'PROXY') + '\', false)">解锁</button>'
       : '';
     return '<tr>' +
       '<td><strong>' + esc(item.domain) + '</strong>' + (item.probeHost && item.probeHost !== item.domain ? ' <span class="muted">(' + esc(item.probeHost) + ')</span>' : '') + '</td>' +
-      '<td><span class="badge ' + cls + '">' + esc(item.status) + '</span>' + lockTag + '</td>' +
+      '<td><span class="badge ' + cls + '">' + esc(item.status) + '</span>' + pendingTag + lockTag + '</td>' +
       '<td>' + fmtMs(item.directMs) + '</td>' +
       '<td>' + fmtMs(item.proxyMs) + '</td>' +
       '<td>' + fmtTime(item.lastChecked) + '</td>' +

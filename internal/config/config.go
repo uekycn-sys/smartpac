@@ -37,8 +37,10 @@ type Config struct {
 	RecheckScanIntervalHours int               `json:"recheckScanIntervalHours"`
 	RecheckNormalAgeDays     int               `json:"recheckNormalAgeDays"`
 	RecheckFailedAgeHours    int               `json:"recheckFailedAgeHours"`
+	RecheckSlowAgeHours      int               `json:"recheckSlowAgeHours,omitempty"`
 	RecheckBatchLimit        int               `json:"recheckBatchLimit"`
 	RecheckEnqueueIntervalMs int               `json:"recheckEnqueueIntervalMs"`
+	DirectSlowThresholdMs    int               `json:"directSlowThresholdMs,omitempty"`
 	ActiveNode               string            `json:"activeNode,omitempty"`
 	Nodes                    []string          `json:"nodes"`
 	AuthUsername             string            `json:"authUsername,omitempty"`
@@ -66,11 +68,13 @@ func Default() *Config {
 		ProxyTimeoutMs:           4000,
 		ProbeConcurrency:         3,
 		PACDebounceMs:            2000,
-		RecheckScanIntervalHours: 6,
+		RecheckScanIntervalHours: 2,
 		RecheckNormalAgeDays:     7,
 		RecheckFailedAgeHours:    24,
+		RecheckSlowAgeHours:      12,
 		RecheckBatchLimit:        20,
 		RecheckEnqueueIntervalMs: 500,
+		DirectSlowThresholdMs:    800,
 		Nodes:                    []string{},
 	}
 }
@@ -144,11 +148,17 @@ func (c *Config) normalizeDefaults() {
 	if c.RecheckFailedAgeHours <= 0 {
 		c.RecheckFailedAgeHours = def.RecheckFailedAgeHours
 	}
+	if c.RecheckSlowAgeHours <= 0 {
+		c.RecheckSlowAgeHours = def.RecheckSlowAgeHours
+	}
 	if c.RecheckBatchLimit <= 0 {
 		c.RecheckBatchLimit = def.RecheckBatchLimit
 	}
 	if c.RecheckEnqueueIntervalMs <= 0 {
 		c.RecheckEnqueueIntervalMs = def.RecheckEnqueueIntervalMs
+	}
+	if c.DirectSlowThresholdMs <= 0 {
+		c.DirectSlowThresholdMs = def.DirectSlowThresholdMs
 	}
 	if c.CFOptimize == nil {
 		c.CFOptimize = &CFOptimizeConfig{}
@@ -207,6 +217,12 @@ func (c *Config) applyEnv() {
 	}
 	if v := envInt("SMART_PAC_DEBOUNCE_MS"); v > 0 {
 		c.PACDebounceMs = v
+	}
+	if v := envInt("SMART_PAC_DIRECT_SLOW_THRESHOLD_MS"); v > 0 {
+		c.DirectSlowThresholdMs = v
+	}
+	if v := envInt("SMART_PAC_RECHECK_SLOW_AGE_HOURS"); v > 0 {
+		c.RecheckSlowAgeHours = v
 	}
 }
 
