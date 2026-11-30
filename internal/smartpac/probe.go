@@ -192,21 +192,30 @@ func runDualChannelProbeWithProbers(
 		directRes.Ms = &worstMs
 	}
 
-	// Step C: Root-host worst-case verification when probing a non-www subdomain with slow direct latency.
+	// Step C: Apex and www worst-case verification whenever probing a non-www subdomain
+	// succeeds directly, preventing split-CDN subdomains (e.g. clientservices.googleapis.com)
+	// from masking a blocked root/www domain regardless of subdomain latency.
 	if rootHost != "" && checkedTarget != rootHost && checkedTarget != "www."+rootHost &&
-		directRes.OK && !directRes.Unstable && proxyRes.OK &&
-		directRes.Ms != nil && *directRes.Ms > DefaultStabilityTriggerMs {
-		rootDirect, rootProxy := runPair(rootHost)
-		if rootProxy.OK {
-			if !rootDirect.OK || rootDirect.Ms == nil {
+		directRes.OK && !directRes.Unstable && proxyRes.OK && directRes.Ms != nil {
+		verifyHost := func(host string) (checkedProxyOK bool) {
+			hDirect, hProxy := runPair(host)
+			if !hProxy.OK {
+				return false
+			}
+			if !hDirect.OK || hDirect.Ms == nil {
 				directRes.Unstable = true
-				if rootDirect.Error != "" {
-					directRes.Error = rootDirect.Error
+				if hDirect.Error != "" {
+					directRes.Error = hDirect.Error
 				}
-			} else if *rootDirect.Ms > *directRes.Ms {
-				worst := *rootDirect.Ms
+			} else if *hDirect.Ms > *directRes.Ms {
+				worst := *hDirect.Ms
 				directRes.Ms = &worst
 			}
+			return true
+		}
+
+		if !verifyHost(rootHost) && !directRes.Unstable {
+			verifyHost("www." + rootHost)
 		}
 	}
 

@@ -47,7 +47,7 @@ func BuildPACContent(store *Store, opts PACOptions) string {
 	}
 
 	directComSet := toSet(SeedRules.SeedDirectCom)
-	proxyComSet := make(map[string]struct{})
+	proxyComSet := toSet(SeedRules.SeedProxyCom)
 
 	if store != nil && store.Domains != nil {
 		for rawDomain, entry := range store.Domains {
@@ -56,6 +56,9 @@ func BuildPACContent(store *Store, opts PACOptions) string {
 				continue
 			}
 			if _, isSeed := seedDirectComSet[root]; isSeed {
+				continue
+			}
+			if _, isSeedProxy := seedProxyComSet[root]; isSeedProxy {
 				continue
 			}
 			if entry == nil || entry.Route == nil {

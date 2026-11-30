@@ -31,8 +31,11 @@ func TestClassifyHost(t *testing.T) {
 		{"www.msftconnecttest.com", "SEED_SUBDOMAIN_DIRECT", "DIRECT"},
 		{"img.b23.tv", "SEED_NON_CN_COM_DIRECT", "DIRECT"},
 		{"www.apple.com", "SEED_COM_DIRECT", "DIRECT"},
-		{"api.openai.com", "LEARNABLE_COM", "LEARNER"},
+		{"oauth2.googleapis.com", "SEED_COM_PROXY", "UPSTREAM"},
+		{"www.gstatic.com", "SEED_COM_PROXY", "UPSTREAM"},
+		{"api.openai.com", "SEED_COM_PROXY", "UPSTREAM"},
 		{"news.ycombinator.com", "LEARNABLE_COM", "LEARNER"},
+		{"api.example.com", "LEARNABLE_COM", "LEARNER"},
 		{"github.io", "OTHER_TLD", "UPSTREAM"},
 	}
 
@@ -177,6 +180,34 @@ func TestBuildPACContentAndServiceAPI(t *testing.T) {
 	}
 	if snap.Summary.DirectCount != 1 {
 		t.Errorf("DirectCount = %d, want 1", snap.Summary.DirectCount)
+	}
+
+	// SeedProxyCom cannot be overridden via /api/lock and overrides stale DIRECT store entries in BuildPACContent
+	req = httptest.NewRequest(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"googleapis.com","route":"DIRECT","locked":true}`))
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/lock on SeedProxyCom status = %d, want 400", rec.Code)
+	}
+
+	staleStore := &Store{
+		Domains: map[string]*DomainEntry{
+			"googleapis.com": {Route: strPtr("DIRECT")},
+		},
+	}
+	pacWithStale := BuildPACContent(staleStore, PACOptions{})
+	directSectionIdx := strings.Index(pacWithStale, "var DIRECT_COM =")
+	proxySectionIdx := strings.Index(pacWithStale, "var PROXY_COM =")
+	if directSectionIdx == -1 || proxySectionIdx == -1 || proxySectionIdx <= directSectionIdx {
+		t.Fatalf("unexpected PAC sections")
+	}
+	directSection := pacWithStale[directSectionIdx:proxySectionIdx]
+	proxySection := pacWithStale[proxySectionIdx:]
+	if strings.Contains(directSection, `"googleapis.com": 1`) {
+		t.Errorf("stale googleapis.com leaked into DIRECT_COM")
+	}
+	if !strings.Contains(proxySection, `"googleapis.com": 1`) {
+		t.Errorf("googleapis.com missing from PROXY_COM")
 	}
 }
 
@@ -357,6 +388,32 @@ func TestRunDualChannelProbeStabilityAndRootCheck(t *testing.T) {
 	if dRes.Unstable || dRes.Ms == nil || *dRes.Ms != 520 {
 		t.Fatalf("expected stable when apex fails both channels, got %+v", dRes)
 	}
+
+	// 6. Fast non-www subdomain (<= 400ms) + apex fails both + www fails direct while proxy succeeds -> Unstable = true
+	dRes, _ = runDualChannelProbeWithProbers(
+		ctx,
+		"sub.splitcdn.com",
+		"splitcdn.com",
+		time.Second,
+		time.Second,
+		func(_ context.Context, target string, _ time.Duration) ProbeResult {
+			switch target {
+			case "sub.splitcdn.com":
+				return ProbeResult{OK: true, Ms: int64Ptr(231)}
+			default:
+				return ProbeResult{OK: false, Error: "i/o timeout"}
+			}
+		},
+		func(_ context.Context, target string, _ time.Duration) ProbeResult {
+			if target == "splitcdn.com" {
+				return ProbeResult{OK: false, Error: "connection refused"}
+			}
+			return ProbeResult{OK: true, Ms: int64Ptr(690)}
+		},
+	)
+	if !dRes.Unstable {
+		t.Fatalf("expected unstable when fast subdomain masks blocked www host, got %+v", dRes)
+	}
 }
 
 func TestServiceRecheckSlowAndPendingScan(t *testing.T) {
@@ -446,28 +503,28 @@ func TestServiceRecheckSlowAndPendingScan(t *testing.T) {
 		t.Fatalf("RunPeriodicRecheckScan() = %d, want 2", count)
 	}
 
-	// 3. HandleProxyVisit upgrades alive.github.com -> github.com, and never downgrades github.com -> alive.github.com
+	// 3. HandleProxyVisit upgrades alive.splitprobe.com -> splitprobe.com, and never downgrades splitprobe.com -> alive.splitprobe.com
 	svc.mu.Lock()
-	svc.store.Domains["github.com"] = &DomainEntry{
-		ProbeHost:   "alive.github.com",
+	svc.store.Domains["splitprobe.com"] = &DomainEntry{
+		ProbeHost:   "alive.splitprobe.com",
 		Route:       strPtr("PROXY"),
 		LastChecked: strPtr(fresh1h),
 	}
 	svc.mu.Unlock()
 
-	svc.HandleProxyVisit("github.com")
+	svc.HandleProxyVisit("splitprobe.com")
 	svc.mu.Lock()
-	gotHost := svc.store.Domains["github.com"].ProbeHost
+	gotHost := svc.store.Domains["splitprobe.com"].ProbeHost
 	svc.mu.Unlock()
-	if gotHost != "github.com" {
-		t.Fatalf("ProbeHost after visiting apex = %q, want github.com", gotHost)
+	if gotHost != "splitprobe.com" {
+		t.Fatalf("ProbeHost after visiting apex = %q, want splitprobe.com", gotHost)
 	}
 
-	svc.HandleProxyVisit("alive.github.com")
+	svc.HandleProxyVisit("alive.splitprobe.com")
 	svc.mu.Lock()
-	gotHost = svc.store.Domains["github.com"].ProbeHost
+	gotHost = svc.store.Domains["splitprobe.com"].ProbeHost
 	svc.mu.Unlock()
-	if gotHost != "github.com" {
-		t.Fatalf("ProbeHost downgraded to %q, want github.com", gotHost)
+	if gotHost != "splitprobe.com" {
+		t.Fatalf("ProbeHost downgraded to %q, want splitprobe.com", gotHost)
 	}
 }

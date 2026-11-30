@@ -10,6 +10,7 @@ var SeedRules = struct {
 	SubdomainDirect    []string
 	SeedDirectCom      []string
 	SeedDirectNonCnCom []string
+	SeedProxyCom       []string
 }{
 	SubdomainDirect: []string{
 		"msftconnecttest.com",
@@ -41,12 +42,49 @@ var SeedRules = struct {
 		"csdn.net",
 		"b23.tv",
 	},
+	// Overseas platforms whose subdomains (e.g. clientservices.googleapis.com, www.gstatic.com)
+	// may be partially reachable directly and otherwise trick root-domain probing into DIRECT.
+	SeedProxyCom: []string{
+		"google.com",
+		"googleapis.com",
+		"gstatic.com",
+		"googleusercontent.com",
+		"googlevideo.com",
+		"googleadservices.com",
+		"googlesyndication.com",
+		"googletagmanager.com",
+		"googletagservices.com",
+		"google-analytics.com",
+		"withgoogle.com",
+		"gvt1.com",
+		"gvt2.com",
+		"youtube.com",
+		"ytimg.com",
+		"ggpht.com",
+		"github.com",
+		"githubusercontent.com",
+		"githubassets.com",
+		"openai.com",
+		"chatgpt.com",
+		"anthropic.com",
+		"claude.com",
+		"discord.com",
+		"discordapp.com",
+		"x.com",
+		"twitter.com",
+		"twimg.com",
+		"facebook.com",
+		"instagram.com",
+		"reddit.com",
+		"netflix.com",
+	},
 }
 
 var (
 	subdomainDirectSet    = toSet(SeedRules.SubdomainDirect)
 	seedDirectComSet      = toSet(SeedRules.SeedDirectCom)
 	seedDirectNonCnComSet = toSet(SeedRules.SeedDirectNonCnCom)
+	seedProxyComSet       = toSet(SeedRules.SeedProxyCom)
 
 	reLocalIPv6 = regexp.MustCompile(`(?i)^(::1$|::ffff:127\.|fe[89ab][0-9a-f]:|fe80:|f[cd][0-9a-f]{0,2}:)`)
 	reIPv4      = regexp.MustCompile(`^\d{1,3}(\.\d{1,3}){3}$`)
@@ -157,6 +195,9 @@ func ClassifyHost(rawHost string) HostClassification {
 	if strings.HasSuffix(bare, ".com") {
 		if _, ok := seedDirectComSet[root]; ok {
 			return HostClassification{Category: "SEED_COM_DIRECT", Exit: "DIRECT", Root: root, Host: bare}
+		}
+		if _, ok := seedProxyComSet[root]; ok {
+			return HostClassification{Category: "SEED_COM_PROXY", Exit: "UPSTREAM", Root: root, Host: bare}
 		}
 		return HostClassification{Category: "LEARNABLE_COM", Exit: "LEARNER", Root: root, Host: bare}
 	}

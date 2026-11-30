@@ -327,6 +327,10 @@ func (s *Service) handleAPILock(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "内置底线种子域名不可覆盖"})
 		return
 	}
+	if _, isSeedProxy := seedProxyComSet[root]; isSeedProxy {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "内置底线种子域名不可覆盖"})
+		return
+	}
 	if body.Route != "DIRECT" && body.Route != "PROXY" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "route 必须为 DIRECT 或 PROXY"})
 		return
@@ -714,7 +718,9 @@ func (s *Service) scheduleStoreSaveLocked() {
 
 func (s *Service) enqueueProbeLocked(rootDomain string, force bool) bool {
 	root := GetRootDomain(rootDomain)
-	if _, isSeed := seedDirectComSet[root]; root == "" || !strings.HasSuffix(root, ".com") || isSeed {
+	_, isSeed := seedDirectComSet[root]
+	_, isSeedProxy := seedProxyComSet[root]
+	if root == "" || !strings.HasSuffix(root, ".com") || isSeed || isSeedProxy {
 		return false
 	}
 	if _, ok := s.queuedSet[root]; ok {
