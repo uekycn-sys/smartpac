@@ -74,6 +74,7 @@ func (s *Server) Start(ctx context.Context) error {
 	httpSrv := &http.Server{
 		Handler:           s.httpHandler,
 		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       90 * time.Second,
 	}
 
 	s.mu.Lock()
@@ -163,7 +164,7 @@ type chanListener struct {
 func newChanListener(addr net.Addr) *chanListener {
 	return &chanListener{
 		addr: addr,
-		ch:   make(chan net.Conn, 128),
+		ch:   make(chan net.Conn, 512),
 		done: make(chan struct{}),
 	}
 }

@@ -4,12 +4,10 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
-	"errors"
 	"net"
 	"net/http"
 	"os"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +17,13 @@ import (
 	"github.com/uekycn-sys/smartpac/internal/inbound/httpproxy"
 	"github.com/uekycn-sys/smartpac/internal/inbound/mixed"
 	"github.com/uekycn-sys/smartpac/internal/outbound"
+)
+
+const (
+	maxLearnedHosts             = 2000
+	directConnectTimeout        = 1200 * time.Millisecond
+	tlsHandshakeFallbackTimeout = 1500 * time.Millisecond
+	storeSaveDebounce           = 2 * time.Second
 )
 
 //go:embed dashboard.html
@@ -65,7 +70,7 @@ type DomainRow struct {
 }
 
 type probeJob struct {
-	root  string
+	host  string
 	force bool
 }
 
@@ -139,27 +144,55 @@ func (s *Service) CloseIdleConnections() {
 	s.proxyHandlr.Close()
 }
 
-// DialRouting records the visit, updates/schedules probing, and dials DIRECT or via the active Outbound.
+// DialRouting records the visit, updates/schedules probing, and dials DIRECT or via the active Outbound
+// with live TCP + TLS ClientHello fallback when DIRECT fails.
 func (s *Service) DialRouting(ctx context.Context, network, address string) (net.Conn, error) {
-	host, _, err := net.SplitHostPort(address)
+	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		host = address
+		port = ""
 	}
-	exitType := s.HandleProxyVisit(host)
-	if exitType == "DIRECT" {
+	exitType, category := s.handleProxyVisitDetailed(host)
+	if category == "LOCAL" {
 		return s.directDial.DialContext(ctx, network, address)
 	}
+	if exitType == "DIRECT" {
+		if category != "LEARNABLE" || s.outbounds == nil {
+			return s.directDial.DialContext(ctx, network, address)
+		}
+		directCtx, cancel := context.WithTimeout(ctx, directConnectTimeout)
+		conn, directErr := s.directDial.DialContext(directCtx, network, address)
+		cancel()
+		if directErr != nil {
+			s.RecordDirectFailure(host, directErr.Error())
+			return s.outbounds.DialContext(ctx, network, address)
+		}
+		if port == "443" {
+			return newTLSFallbackConn(conn, address, tlsHandshakeFallbackTimeout, s.outbounds.DialContext, func(reason string) {
+				s.RecordDirectFailure(host, reason)
+			}), nil
+		}
+		return conn, nil
+	}
+
 	if s.outbounds == nil {
 		return s.directDial.DialContext(ctx, network, address)
 	}
-	return s.outbounds.DialContext(ctx, network, address)
+	conn, upErr := s.outbounds.DialContext(ctx, network, address)
+	if upErr == nil {
+		return conn, nil
+	}
+	if ctx.Err() == nil {
+		if fbConn, fbErr := s.directDial.DialContext(ctx, network, address); fbErr == nil {
+			return fbConn, nil
+		}
+	}
+	return nil, upErr
 }
 
-// Start initializes the PAC file if missing, starts periodic rechecks, and runs the PAC HTTP+Proxy listener.
+// Start initializes the PAC file, starts periodic rechecks, and runs the PAC HTTP+Proxy listener.
 func (s *Service) Start(ctx context.Context) error {
-	if _, err := os.Stat(s.cfg.PACFile); errors.Is(err, os.ErrNotExist) {
-		_, _ = s.RebuildPACNow()
-	}
+	_, _ = s.RebuildPACNow()
 
 	s.RunPeriodicRecheckScan()
 	go s.recheckLoop()
@@ -318,16 +351,12 @@ func (s *Service) handleAPILock(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	root := GetRootDomain(body.Domain)
-	if root == "" || !strings.HasSuffix(root, ".com") {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "仅支持锁定 .com 一级域名"})
+	info := ClassifyHost(body.Domain)
+	if info.Host == "" || info.Category == "LOCAL" || info.Category == "PUBLIC_IP" || info.Category == "CN" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "仅支持锁定可学习域名或主机"})
 		return
 	}
-	if _, isSeed := seedDirectComSet[root]; isSeed {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "内置底线种子域名不可覆盖"})
-		return
-	}
-	if _, isSeedProxy := seedProxyComSet[root]; isSeedProxy {
+	if info.Category == "SEED_SUBDOMAIN_DIRECT" || info.Category == "SEED_COM_DIRECT" || info.Category == "SEED_NON_CN_COM_DIRECT" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "内置底线种子域名不可覆盖"})
 		return
 	}
@@ -339,28 +368,26 @@ func (s *Service) handleAPILock(w http.ResponseWriter, r *http.Request) {
 	if body.Locked != nil {
 		locked = *body.Locked
 	}
+	host := info.Host
 
 	s.mu.Lock()
-	existing := s.store.Domains[root]
+	existing := s.store.Domains[host]
 	if existing == nil {
-		probeHost := NormalizeHost(body.Domain)
-		if probeHost == "" {
-			probeHost = root
-		}
 		existing = &DomainEntry{
-			ProbeHost: probeHost,
+			ProbeHost: host,
 			LastSeen:  strPtr(time.Now().UTC().Format(time.RFC3339)),
 		}
-		s.store.Domains[root] = existing
+		s.store.Domains[host] = existing
 	}
+	existing.ProbeHost = host
 	existing.Route = strPtr(body.Route)
 	existing.Locked = locked
 	existing.PendingRoute = nil
+	s.pruneStoreLocked()
 	_ = s.saveStoreSyncLocked()
-	s.schedulePACRebuildLocked()
 	s.mu.Unlock()
 
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "domain": root, "entry": existing})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "domain": host, "entry": existing})
 }
 
 func (s *Service) handleAPIRecheck(w http.ResponseWriter, r *http.Request) {
@@ -371,28 +398,26 @@ func (s *Service) handleAPIRecheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	root := GetRootDomain(body.Domain)
-	if _, isSeed := seedDirectComSet[root]; root == "" || !strings.HasSuffix(root, ".com") || isSeed {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "仅支持对非种子 .com 一级域名触发复检"})
+	info := ClassifyHost(body.Domain)
+	if info.Category != "LEARNABLE" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "仅支持对可学习主机触发复检"})
 		return
 	}
+	host := info.Host
 
 	s.mu.Lock()
-	if s.store.Domains[root] == nil {
-		probeHost := NormalizeHost(body.Domain)
-		if probeHost == "" {
-			probeHost = root
-		}
-		s.store.Domains[root] = &DomainEntry{
-			ProbeHost: probeHost,
+	if s.store.Domains[host] == nil {
+		s.store.Domains[host] = &DomainEntry{
+			ProbeHost: host,
 			LastSeen:  strPtr(time.Now().UTC().Format(time.RFC3339)),
 		}
+		s.pruneStoreLocked()
 		_ = s.saveStoreSyncLocked()
 	}
-	queued := s.enqueueProbeLocked(root, true)
+	queued := s.enqueueProbeLocked(host, true)
 	s.mu.Unlock()
 
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "domain": root, "queued": queued})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "domain": host, "queued": queued})
 }
 
 func (s *Service) handleAPIRecheckSlow(w http.ResponseWriter) {
@@ -407,7 +432,7 @@ func (s *Service) handleAPIRecheckSlow(w http.ResponseWriter) {
 	})
 }
 
-// RecheckSlowDirectDomains queues unlocked slow DIRECT or pending-flip .com domains for immediate forced re-probing.
+// RecheckSlowDirectDomains queues unlocked slow DIRECT or pending-flip hosts for immediate forced re-probing.
 func (s *Service) RecheckSlowDirectDomains() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -417,7 +442,7 @@ func (s *Service) RecheckSlowDirectDomains() []string {
 		if entry == nil || entry.Locked {
 			continue
 		}
-		if _, isSeed := seedDirectComSet[domain]; isSeed || !strings.HasSuffix(domain, ".com") {
+		if ClassifyHost(domain).Category != "LEARNABLE" {
 			continue
 		}
 		hasPending := entry.PendingRoute != nil && *entry.PendingRoute != ""
@@ -613,6 +638,11 @@ func (s *Service) handleAPIOutboundRemove(w http.ResponseWriter, r *http.Request
 
 // HandleProxyVisit classifies rawHost, updates counters/learners, and returns DIRECT or UPSTREAM.
 func (s *Service) HandleProxyVisit(rawHost string) string {
+	exitType, _ := s.handleProxyVisitDetailed(rawHost)
+	return exitType
+}
+
+func (s *Service) handleProxyVisitDetailed(rawHost string) (exitType string, category string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -624,41 +654,111 @@ func (s *Service) HandleProxyVisit(rawHost string) string {
 	s.store.Stats.TodayRequests++
 
 	info := ClassifyHost(rawHost)
-	if info.Category != "LEARNABLE_COM" {
+	if info.Category != "LEARNABLE" {
 		s.scheduleStoreSaveLocked()
-		return info.Exit
+		return info.Exit, info.Category
 	}
 
-	root := info.Root
+	host := info.Host
 	nowISO := time.Now().UTC().Format(time.RFC3339)
-	entry := s.store.Domains[root]
+	entry := s.store.Domains[host]
 	if entry == nil {
 		entry = &DomainEntry{
-			ProbeHost: info.Host,
+			ProbeHost: host,
 			LastSeen:  strPtr(nowISO),
 		}
-		s.store.Domains[root] = entry
+		s.store.Domains[host] = entry
+		s.pruneStoreLocked()
 		s.scheduleStoreSaveLocked()
-		s.enqueueProbeLocked(root, false)
-		return "UPSTREAM"
+		s.enqueueProbeLocked(host, false)
+		return "UPSTREAM", info.Category
 	}
 
 	entry.LastSeen = strPtr(nowISO)
 	if entry.ProbeHost == "" {
-		entry.ProbeHost = info.Host
-	} else if (info.Host == root || info.Host == "www."+root) && entry.ProbeHost != root && entry.ProbeHost != "www."+root {
-		entry.ProbeHost = info.Host
+		entry.ProbeHost = host
 	}
 	s.scheduleStoreSaveLocked()
 
 	if entry.Route == nil || *entry.Route == "" {
-		s.enqueueProbeLocked(root, false)
-		return "UPSTREAM"
+		s.enqueueProbeLocked(host, false)
+		return "UPSTREAM", info.Category
 	}
 	if *entry.Route == "DIRECT" {
-		return "DIRECT"
+		return "DIRECT", info.Category
 	}
-	return "UPSTREAM"
+	return "UPSTREAM", info.Category
+}
+
+// RecordDirectFailure marks a learnable host as PROXY immediately after a live DIRECT TCP or TLS failure.
+func (s *Service) RecordDirectFailure(rawHost, _ string) {
+	host := NormalizeHost(rawHost)
+	if host == "" || ClassifyHost(host).Category != "LEARNABLE" {
+		return
+	}
+
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry := s.store.Domains[host]
+	if entry == nil {
+		entry = &DomainEntry{
+			ProbeHost: host,
+			LastSeen:  strPtr(nowISO),
+		}
+		s.store.Domains[host] = entry
+	}
+	if entry.Locked {
+		return
+	}
+	entry.ProbeHost = host
+	entry.Route = strPtr("PROXY")
+	entry.PendingRoute = nil
+	entry.DirectMs = nil
+	entry.FailStreak++
+	entry.LastChecked = strPtr(nowISO)
+	s.pruneStoreLocked()
+	s.scheduleStoreSaveLocked()
+}
+
+func (s *Service) pruneStoreLocked() {
+	if len(s.store.Domains) <= maxLearnedHosts {
+		return
+	}
+	type evictCandidate struct {
+		host     string
+		lastSeen int64
+	}
+	var candidates []evictCandidate
+	for host, entry := range s.store.Domains {
+		if entry != nil && entry.Locked {
+			continue
+		}
+		if _, ok := s.queuedSet[host]; ok {
+			continue
+		}
+		if _, ok := s.activeSet[host]; ok {
+			continue
+		}
+		var ts int64
+		if entry != nil && entry.LastSeen != nil && *entry.LastSeen != "" {
+			if parsed, err := time.Parse(time.RFC3339, *entry.LastSeen); err == nil {
+				ts = parsed.UnixNano()
+			}
+		}
+		candidates = append(candidates, evictCandidate{host: host, lastSeen: ts})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].lastSeen != candidates[j].lastSeen {
+			return candidates[i].lastSeen < candidates[j].lastSeen
+		}
+		return candidates[i].host < candidates[j].host
+	})
+	excess := len(s.store.Domains) - maxLearnedHosts
+	for i := 0; i < len(candidates) && i < excess; i++ {
+		delete(s.store.Domains, candidates[i].host)
+	}
 }
 
 // RebuildPACNow compiles the PAC file immediately and persists pacUpdatedAt.
@@ -679,19 +779,6 @@ func (s *Service) RebuildPACNow() (string, error) {
 	return pacText, err
 }
 
-func (s *Service) schedulePACRebuildLocked() {
-	if s.stopped {
-		return
-	}
-	if s.pacTimer != nil {
-		s.pacTimer.Stop()
-	}
-	d := time.Duration(s.cfg.PACDebounceMs) * time.Millisecond
-	s.pacTimer = time.AfterFunc(d, func() {
-		_, _ = s.RebuildPACNow()
-	})
-}
-
 func (s *Service) saveStoreSyncLocked() error {
 	if s.stopped {
 		return nil
@@ -708,7 +795,7 @@ func (s *Service) scheduleStoreSaveLocked() {
 	if s.stopped || s.saveTimer != nil {
 		return
 	}
-	s.saveTimer = time.AfterFunc(300*time.Millisecond, func() {
+	s.saveTimer = time.AfterFunc(storeSaveDebounce, func() {
 		s.mu.Lock()
 		s.saveTimer = nil
 		_ = s.saveStoreSyncLocked()
@@ -716,24 +803,22 @@ func (s *Service) scheduleStoreSaveLocked() {
 	})
 }
 
-func (s *Service) enqueueProbeLocked(rootDomain string, force bool) bool {
-	root := GetRootDomain(rootDomain)
-	_, isSeed := seedDirectComSet[root]
-	_, isSeedProxy := seedProxyComSet[root]
-	if root == "" || !strings.HasSuffix(root, ".com") || isSeed || isSeedProxy {
+func (s *Service) enqueueProbeLocked(rawHost string, force bool) bool {
+	host := NormalizeHost(rawHost)
+	if host == "" || ClassifyHost(host).Category != "LEARNABLE" {
 		return false
 	}
-	if _, ok := s.queuedSet[root]; ok {
+	if _, ok := s.queuedSet[host]; ok {
 		return false
 	}
-	if _, ok := s.activeSet[root]; ok {
+	if _, ok := s.activeSet[host]; ok {
 		return false
 	}
-	if entry := s.store.Domains[root]; !force && entry != nil && entry.Locked {
+	if entry := s.store.Domains[host]; !force && entry != nil && entry.Locked {
 		return false
 	}
-	s.queuedSet[root] = struct{}{}
-	s.probeQueue = append(s.probeQueue, probeJob{root: root, force: force})
+	s.queuedSet[host] = struct{}{}
+	s.probeQueue = append(s.probeQueue, probeJob{host: host, force: force})
 	s.pumpProbeQueueLocked()
 	return true
 }
@@ -742,13 +827,13 @@ func (s *Service) pumpProbeQueueLocked() {
 	for len(s.activeSet) < s.cfg.ProbeConcurrency && len(s.probeQueue) > 0 {
 		job := s.probeQueue[0]
 		s.probeQueue = s.probeQueue[1:]
-		delete(s.queuedSet, job.root)
-		s.activeSet[job.root] = struct{}{}
+		delete(s.queuedSet, job.host)
+		s.activeSet[job.host] = struct{}{}
 
 		go func(j probeJob) {
 			defer func() {
 				s.mu.Lock()
-				delete(s.activeSet, j.root)
+				delete(s.activeSet, j.host)
 				s.pumpProbeQueueLocked()
 				s.mu.Unlock()
 			}()
@@ -763,10 +848,10 @@ func (s *Service) processProbeJob(job probeJob) {
 		s.mu.Unlock()
 		return
 	}
-	existing := s.store.Domains[job.root]
+	existing := s.store.Domains[job.host]
 	if existing == nil {
 		existing = &DomainEntry{
-			ProbeHost: job.root,
+			ProbeHost: job.host,
 			LastSeen:  strPtr(time.Now().UTC().Format(time.RFC3339)),
 		}
 	}
@@ -776,7 +861,7 @@ func (s *Service) processProbeJob(job probeJob) {
 	}
 	targetHost := existing.ProbeHost
 	if targetHost == "" {
-		targetHost = job.root
+		targetHost = job.host
 	}
 	s.mu.Unlock()
 
@@ -798,7 +883,7 @@ func (s *Service) processProbeJob(job probeJob) {
 		ctx,
 		dialProxy,
 		targetHost,
-		job.root,
+		targetHost,
 		time.Duration(s.cfg.DirectTimeoutMs)*time.Millisecond,
 		time.Duration(s.cfg.ProxyTimeoutMs)*time.Millisecond,
 	)
@@ -808,7 +893,7 @@ func (s *Service) processProbeJob(job probeJob) {
 	if s.stopped {
 		return
 	}
-	current := s.store.Domains[job.root]
+	current := s.store.Domains[job.host]
 	if current == nil {
 		current = existing
 	}
@@ -827,14 +912,14 @@ func (s *Service) processProbeJob(job probeJob) {
 	}
 	probeHost := current.ProbeHost
 	if probeHost == "" {
-		probeHost = job.root
+		probeHost = job.host
 	}
 	lastSeen := current.LastSeen
 	if lastSeen == nil {
 		lastSeen = strPtr(nowISO)
 	}
 
-	s.store.Domains[job.root] = &DomainEntry{
+	s.store.Domains[job.host] = &DomainEntry{
 		ProbeHost:    probeHost,
 		Route:        strPtr(nextRoute),
 		DirectMs:     verdict.DirectMs,
@@ -845,21 +930,19 @@ func (s *Service) processProbeJob(job probeJob) {
 		LastSeen:     lastSeen,
 		LastChecked:  strPtr(nowISO),
 	}
+	s.pruneStoreLocked()
 	_ = s.saveStoreSyncLocked()
-	if !keepLocked && verdict.Changed {
-		s.schedulePACRebuildLocked()
-	}
 	if !keepLocked && nextPending != nil && *nextPending != "" {
 		delay := s.pendingConfirmDelay
 		if delay <= 0 {
 			delay = 15 * time.Second
 		}
-		domain := job.root
+		host := job.host
 		time.AfterFunc(delay, func() {
 			s.mu.Lock()
 			if !s.stopped {
-				if entry := s.store.Domains[domain]; entry != nil && !entry.Locked && entry.PendingRoute != nil && *entry.PendingRoute != "" {
-					s.enqueueProbeLocked(domain, false)
+				if entry := s.store.Domains[host]; entry != nil && !entry.Locked && entry.PendingRoute != nil && *entry.PendingRoute != "" {
+					s.enqueueProbeLocked(host, false)
 				}
 			}
 			s.mu.Unlock()

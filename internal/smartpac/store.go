@@ -6,8 +6,10 @@ import (
 	"time"
 )
 
-// DomainEntry stores the learned routing decision and probe metrics for a .com root domain.
-// Field names match smart-pac.js (.smart-pac-data.json) for full compatibility.
+// CurrentSchemaVersion identifies the exact-host store layout (v2).
+const CurrentSchemaVersion = 2
+
+// DomainEntry stores the learned routing decision and probe metrics for an exact host.
 type DomainEntry struct {
 	ProbeHost    string  `json:"probeHost"`
 	Route        *string `json:"route"`
@@ -20,7 +22,7 @@ type DomainEntry struct {
 	LastChecked  *string `json:"lastChecked"`
 }
 
-// StoreStats tracks daily request counts into the Smart PAC learner.
+// StoreStats tracks daily request counts into the Smart PAC router.
 type StoreStats struct {
 	TodayDate     string `json:"todayDate"`
 	TodayRequests int    `json:"todayRequests"`
@@ -28,9 +30,10 @@ type StoreStats struct {
 
 // Store is the persistent state serialized to .smart-pac-data.json.
 type Store struct {
-	Domains      map[string]*DomainEntry `json:"domains"`
-	Stats        StoreStats              `json:"stats"`
-	PACUpdatedAt *string                 `json:"pacUpdatedAt"`
+	SchemaVersion int                     `json:"schemaVersion,omitempty"`
+	Domains       map[string]*DomainEntry `json:"domains"`
+	Stats         StoreStats              `json:"stats"`
+	PACUpdatedAt  *string                 `json:"pacUpdatedAt"`
 }
 
 func localDateKey(now time.Time) string {
@@ -39,7 +42,8 @@ func localDateKey(now time.Time) string {
 
 func newEmptyStore() *Store {
 	return &Store{
-		Domains: make(map[string]*DomainEntry),
+		SchemaVersion: CurrentSchemaVersion,
+		Domains:       make(map[string]*DomainEntry),
 		Stats: StoreStats{
 			TodayDate:     localDateKey(time.Now()),
 			TodayRequests: 0,
@@ -47,7 +51,7 @@ func newEmptyStore() *Store {
 	}
 }
 
-// LoadStore loads .smart-pac-data.json from disk, returning an empty store if missing or invalid.
+// LoadStore loads .smart-pac-data.json from disk, migrating v1 root-domain records to v2 exact-host keys.
 func LoadStore(dataFile string) *Store {
 	raw, err := os.ReadFile(dataFile)
 	if err != nil {
@@ -63,7 +67,42 @@ func LoadStore(dataFile string) *Store {
 	if parsed.Stats.TodayDate == "" {
 		parsed.Stats.TodayDate = localDateKey(time.Now())
 	}
+	if parsed.SchemaVersion < CurrentSchemaVersion {
+		migrateStoreV1ToV2(&parsed)
+	}
 	return &parsed
+}
+
+func migrateStoreV1ToV2(s *Store) {
+	migrated := make(map[string]*DomainEntry, len(s.Domains))
+	for oldKey, entry := range s.Domains {
+		if entry == nil {
+			continue
+		}
+		host := NormalizeHost(entry.ProbeHost)
+		if host == "" {
+			host = NormalizeHost(oldKey)
+		}
+		if host == "" || ClassifyHost(host).Category != "LEARNABLE" {
+			continue
+		}
+		cp := *entry
+		cp.ProbeHost = host
+
+		if existing, exists := migrated[host]; exists {
+			// On collision, prefer locked entries or PROXY entries for safety.
+			if existing.Locked && !cp.Locked {
+				continue
+			}
+			if !cp.Locked && existing.Route != nil && *existing.Route == "PROXY" &&
+				(cp.Route == nil || *cp.Route != "PROXY") {
+				continue
+			}
+		}
+		migrated[host] = &cp
+	}
+	s.Domains = migrated
+	s.SchemaVersion = CurrentSchemaVersion
 }
 
 // AtomicWriteFile writes content to targetPath via a temporary file and rename.

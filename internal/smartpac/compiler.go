@@ -27,16 +27,10 @@ func formatES5ObjectLiteral(keys []string, indent string) string {
 	return "{\n" + strings.Join(lines, ",\n") + "\n}"
 }
 
-// BuildPACContent compiles a strict ES5 FindProxyForURL PAC script from the learned domain store.
-func BuildPACContent(store *Store, opts PACOptions) string {
-	upHost := opts.UpstreamHost
-	if upHost == "" {
-		upHost = "127.0.0.1"
-	}
-	upPort := opts.UpstreamPort
-	if upPort == "" {
-		upPort = "1180"
-	}
+// BuildPACContent compiles a lightweight ES5 fail-open FindProxyForURL PAC script.
+// All non-local/non-CN/non-seed traffic is directed through the local SmartPAC router,
+// falling back to DIRECT automatically if SmartPAC is offline.
+func BuildPACContent(_ *Store, opts PACOptions) string {
 	lnHost := opts.ListenHost
 	if lnHost == "" {
 		lnHost = "127.0.0.1"
@@ -46,73 +40,33 @@ func BuildPACContent(store *Store, opts PACOptions) string {
 		lnPort = "1181"
 	}
 
-	directComSet := toSet(SeedRules.SeedDirectCom)
-	proxyComSet := toSet(SeedRules.SeedProxyCom)
-
-	if store != nil && store.Domains != nil {
-		for rawDomain, entry := range store.Domains {
-			root := GetRootDomain(rawDomain)
-			if root == "" || !strings.HasSuffix(root, ".com") {
-				continue
-			}
-			if _, isSeed := seedDirectComSet[root]; isSeed {
-				continue
-			}
-			if _, isSeedProxy := seedProxyComSet[root]; isSeedProxy {
-				continue
-			}
-			if entry == nil || entry.Route == nil {
-				continue
-			}
-			switch *entry.Route {
-			case "DIRECT":
-				directComSet[root] = struct{}{}
-			case "PROXY":
-				proxyComSet[root] = struct{}{}
-			}
-		}
-	}
-
 	subdomainDirectKeys := append([]string(nil), SeedRules.SubdomainDirect...)
 	sort.Strings(subdomainDirectKeys)
 
 	seedNonCnComKeys := append([]string(nil), SeedRules.SeedDirectNonCnCom...)
 	sort.Strings(seedNonCnComKeys)
 
-	directComKeys := make([]string, 0, len(directComSet))
-	for k := range directComSet {
-		directComKeys = append(directComKeys, k)
-	}
-	sort.Strings(directComKeys)
+	seedDirectComKeys := append([]string(nil), SeedRules.SeedDirectCom...)
+	sort.Strings(seedDirectComKeys)
 
-	proxyComKeys := make([]string, 0, len(proxyComSet))
-	for k := range proxyComSet {
-		proxyComKeys = append(proxyComKeys, k)
-	}
-	sort.Strings(proxyComKeys)
-
-	upstreamStr := fmt.Sprintf("SOCKS5 %s:%s; SOCKS %s:%s; PROXY %s:%s; DIRECT", upHost, upPort, upHost, upPort, upHost, upPort)
-	learnerStr := fmt.Sprintf("PROXY %s:%s; SOCKS5 %s:%s; SOCKS %s:%s; DIRECT", lnHost, lnPort, upHost, upPort, upHost, upPort)
-
-	upJSON, _ := json.Marshal(upstreamStr)
-	lnJSON, _ := json.Marshal(learnerStr)
+	smartProxyStr := fmt.Sprintf("PROXY %s:%s; SOCKS5 %s:%s; DIRECT", lnHost, lnPort, lnHost, lnPort)
+	smartProxyJSON, _ := json.Marshal(smartProxyStr)
 
 	return fmt.Sprintf(`/**
- * 渐进式自学习 PAC 分流脚本 (由 smartpac 自动编译生成)
+ * SmartPAC 高可用分流 PAC 脚本 (Fail-Open 模式)
+ * 本地/国内底线直连，其余流量统一经由本地 SmartPAC 内核智能路由与兜底；
+ * 当 SmartPAC 未运行时，浏览器自动降级为 DIRECT。
  * 严格 ES5 语法，零 DNS 阻塞
  */
 
 var DIRECT = "DIRECT";
-var UPSTREAM = %s;
-var LEARNER = %s;
+var SMART_PROXY = %s;
 
 var SUBDOMAIN_DIRECT = %s;
 
 var SEED_DIRECT_NON_CN_COM = %s;
 
-var DIRECT_COM = %s;
-
-var PROXY_COM = %s;
+var SEED_DIRECT_COM = %s;
 
 function getRootDomain(host) {
     var parts = host.split(".");
@@ -136,12 +90,12 @@ function FindProxyForURL(url, host) {
     var h = String(host).toLowerCase().replace(/\.+$/, "");
     var bare = h.replace(/^\[|\]$/g, "");
 
-    // L0: 本地与局域网 -> DIRECT；其他公网纯 IP -> UPSTREAM
+    // L0: 本地与局域网 -> DIRECT；公网纯 IP -> SMART_PROXY
     if (bare.indexOf(":") !== -1) {
         if (/^(::1$|::ffff:127\.|fe[89ab][0-9a-f]:|fe80:|f[cd][0-9a-f]{0,2}:)/i.test(bare)) {
             return DIRECT;
         }
-        return UPSTREAM;
+        return SMART_PROXY;
     }
     if ((typeof isPlainHostName === "function" && isPlainHostName(bare)) || bare.indexOf(".") === -1) {
         return DIRECT;
@@ -153,7 +107,7 @@ function FindProxyForURL(url, host) {
         if (/^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|0\.)/.test(bare)) {
             return DIRECT;
         }
-        return UPSTREAM;
+        return SMART_PROXY;
     }
 
     // L1: 所有 .cn 域名 -> DIRECT
@@ -161,7 +115,7 @@ function FindProxyForURL(url, host) {
         return DIRECT;
     }
 
-    // L2: 极简底线种子 (系统探测/更新 + 高频国内非 .cn/.com)
+    // L2: 极简底线直连种子 (系统探测/更新 + 国内银行/高频国内非 .cn)
     if (matchSubdomainTable(bare, SUBDOMAIN_DIRECT)) {
         return DIRECT;
     }
@@ -169,23 +123,17 @@ function FindProxyForURL(url, host) {
     if (SEED_DIRECT_NON_CN_COM.hasOwnProperty(root)) {
         return DIRECT;
     }
-
-    // L3: 已学习的 .com 一级域名表
-    if (/\.com$/.test(bare)) {
-        if (DIRECT_COM.hasOwnProperty(root)) return DIRECT;
-        if (PROXY_COM.hasOwnProperty(root)) return UPSTREAM;
-        return LEARNER;
+    if (/\.com$/.test(bare) && SEED_DIRECT_COM.hasOwnProperty(root)) {
+        return DIRECT;
     }
 
-    // L4: 其余所有非 .cn/.com 域名 -> UPSTREAM
-    return UPSTREAM;
+    // L3: 其余所有流量进入本地 SmartPAC 内核 (Exact-Host 智能路由 + 失败兜底)
+    return SMART_PROXY;
 }
 `,
-		string(upJSON),
-		string(lnJSON),
+		string(smartProxyJSON),
 		formatES5ObjectLiteral(subdomainDirectKeys, "    "),
 		formatES5ObjectLiteral(seedNonCnComKeys, "    "),
-		formatES5ObjectLiteral(directComKeys, "    "),
-		formatES5ObjectLiteral(proxyComKeys, "    "),
+		formatES5ObjectLiteral(seedDirectComKeys, "    "),
 	)
 }

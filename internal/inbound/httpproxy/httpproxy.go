@@ -49,7 +49,8 @@ func NewHandler(dialFn inbound.DialFunc, auth *Auth) *Handler {
 	tr := &http.Transport{
 		DialContext:           dialFn,
 		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          100,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,

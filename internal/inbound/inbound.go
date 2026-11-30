@@ -42,6 +42,13 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 // Relay copies bytes bidirectionally between a and b until both directions complete or error.
 func Relay(a, b net.Conn) {
 	var wg sync.WaitGroup
@@ -49,7 +56,9 @@ func Relay(a, b net.Conn) {
 
 	copyDir := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, err := io.Copy(dst, src)
+		bufPtr := relayBufPool.Get().(*[]byte)
+		defer relayBufPool.Put(bufPtr)
+		_, err := io.CopyBuffer(dst, src, *bufPtr)
 		if err != nil {
 			_ = dst.Close()
 			_ = src.Close()

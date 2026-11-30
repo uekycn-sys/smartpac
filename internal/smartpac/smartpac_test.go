@@ -3,8 +3,11 @@ package smartpac
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -31,12 +34,12 @@ func TestClassifyHost(t *testing.T) {
 		{"www.msftconnecttest.com", "SEED_SUBDOMAIN_DIRECT", "DIRECT"},
 		{"img.b23.tv", "SEED_NON_CN_COM_DIRECT", "DIRECT"},
 		{"www.apple.com", "SEED_COM_DIRECT", "DIRECT"},
-		{"oauth2.googleapis.com", "SEED_COM_PROXY", "UPSTREAM"},
-		{"www.gstatic.com", "SEED_COM_PROXY", "UPSTREAM"},
-		{"api.openai.com", "SEED_COM_PROXY", "UPSTREAM"},
-		{"news.ycombinator.com", "LEARNABLE_COM", "LEARNER"},
-		{"api.example.com", "LEARNABLE_COM", "LEARNER"},
-		{"github.io", "OTHER_TLD", "UPSTREAM"},
+		{"oauth2.googleapis.com", "LEARNABLE", "LEARNER"},
+		{"www.gstatic.com", "LEARNABLE", "LEARNER"},
+		{"api.openai.com", "LEARNABLE", "LEARNER"},
+		{"news.ycombinator.com", "LEARNABLE", "LEARNER"},
+		{"github.io", "LEARNABLE", "LEARNER"},
+		{"api.telegram.org", "LEARNABLE", "LEARNER"},
 	}
 
 	for _, tc := range cases {
@@ -126,12 +129,26 @@ func TestBuildPACContentAndServiceAPI(t *testing.T) {
 	svc := NewService(cfg, nil)
 	defer svc.Close()
 
-	// Lock a .com domain via HTTP API
+	// Lock exact hosts across TLDs via HTTP API
 	req := httptest.NewRequest(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"www.baidu.com","route":"DIRECT","locked":true}`))
 	rec := httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/lock status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"oauth2.googleapis.com","route":"PROXY","locked":true}`))
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/lock exact subdomain status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"api.telegram.org","route":"PROXY","locked":true}`))
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/lock non-.com host status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 
 	// Rebuild PAC via HTTP API
@@ -142,7 +159,7 @@ func TestBuildPACContentAndServiceAPI(t *testing.T) {
 		t.Fatalf("POST /api/rebuild status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 
-	// Fetch PAC
+	// Fetch PAC (lightweight fail-open script without learned DIRECT_COM/PROXY_COM tables)
 	req = httptest.NewRequest(http.MethodGet, "/1180.pac.txt", nil)
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
@@ -157,13 +174,19 @@ func TestBuildPACContentAndServiceAPI(t *testing.T) {
 	}
 	pacBody := rec.Body.String()
 	for _, needle := range []string{
-		`var UPSTREAM = "SOCKS5 127.0.0.1:1180;`,
-		`var LEARNER = "PROXY 127.0.0.1:1181;`,
-		`"baidu.com": 1`,
+		`var SMART_PROXY = "PROXY 127.0.0.1:1181; SOCKS5 127.0.0.1:1181; DIRECT";`,
+		`var SUBDOMAIN_DIRECT =`,
+		`var SEED_DIRECT_COM =`,
+		`"apple.com": 1`,
 		`function FindProxyForURL(url, host)`,
 	} {
 		if !strings.Contains(pacBody, needle) {
 			t.Errorf("PAC missing %q", needle)
+		}
+	}
+	for _, forbidden := range []string{`var DIRECT_COM =`, `var PROXY_COM =`, `"baidu.com": 1`} {
+		if strings.Contains(pacBody, forbidden) {
+			t.Errorf("minimal fail-open PAC should not contain %q", forbidden)
 		}
 	}
 
@@ -178,36 +201,16 @@ func TestBuildPACContentAndServiceAPI(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
 		t.Fatal(err)
 	}
-	if snap.Summary.DirectCount != 1 {
-		t.Errorf("DirectCount = %d, want 1", snap.Summary.DirectCount)
+	if snap.Summary.DirectCount != 1 || snap.Summary.ProxyCount != 2 {
+		t.Errorf("Summary = %+v, want DirectCount=1 ProxyCount=2", snap.Summary)
 	}
 
-	// SeedProxyCom cannot be overridden via /api/lock and overrides stale DIRECT store entries in BuildPACContent
-	req = httptest.NewRequest(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"googleapis.com","route":"DIRECT","locked":true}`))
+	// SeedDirectCom cannot be overridden via /api/lock
+	req = httptest.NewRequest(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"apple.com","route":"PROXY","locked":true}`))
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("POST /api/lock on SeedProxyCom status = %d, want 400", rec.Code)
-	}
-
-	staleStore := &Store{
-		Domains: map[string]*DomainEntry{
-			"googleapis.com": {Route: strPtr("DIRECT")},
-		},
-	}
-	pacWithStale := BuildPACContent(staleStore, PACOptions{})
-	directSectionIdx := strings.Index(pacWithStale, "var DIRECT_COM =")
-	proxySectionIdx := strings.Index(pacWithStale, "var PROXY_COM =")
-	if directSectionIdx == -1 || proxySectionIdx == -1 || proxySectionIdx <= directSectionIdx {
-		t.Fatalf("unexpected PAC sections")
-	}
-	directSection := pacWithStale[directSectionIdx:proxySectionIdx]
-	proxySection := pacWithStale[proxySectionIdx:]
-	if strings.Contains(directSection, `"googleapis.com": 1`) {
-		t.Errorf("stale googleapis.com leaked into DIRECT_COM")
-	}
-	if !strings.Contains(proxySection, `"googleapis.com": 1`) {
-		t.Errorf("googleapis.com missing from PROXY_COM")
+		t.Fatalf("POST /api/lock on SeedDirectCom status = %d, want 400", rec.Code)
 	}
 }
 
@@ -503,28 +506,173 @@ func TestServiceRecheckSlowAndPendingScan(t *testing.T) {
 		t.Fatalf("RunPeriodicRecheckScan() = %d, want 2", count)
 	}
 
-	// 3. HandleProxyVisit upgrades alive.splitprobe.com -> splitprobe.com, and never downgrades splitprobe.com -> alive.splitprobe.com
+	// 3. Exact-host tracking: visiting splitprobe.com does not overwrite alive.splitprobe.com
 	svc.mu.Lock()
-	svc.store.Domains["splitprobe.com"] = &DomainEntry{
+	svc.store.Domains["alive.splitprobe.com"] = &DomainEntry{
 		ProbeHost:   "alive.splitprobe.com",
 		Route:       strPtr("PROXY"),
 		LastChecked: strPtr(fresh1h),
 	}
 	svc.mu.Unlock()
 
-	svc.HandleProxyVisit("splitprobe.com")
+	if exit := svc.HandleProxyVisit("splitprobe.com"); exit != "UPSTREAM" {
+		t.Fatalf("HandleProxyVisit(splitprobe.com) = %q, want UPSTREAM", exit)
+	}
 	svc.mu.Lock()
-	gotHost := svc.store.Domains["splitprobe.com"].ProbeHost
+	_, hasApex := svc.store.Domains["splitprobe.com"]
+	_, hasSub := svc.store.Domains["alive.splitprobe.com"]
 	svc.mu.Unlock()
-	if gotHost != "splitprobe.com" {
-		t.Fatalf("ProbeHost after visiting apex = %q, want splitprobe.com", gotHost)
+	if !hasApex || !hasSub {
+		t.Fatalf("expected exact-host separation: hasApex=%v hasSub=%v", hasApex, hasSub)
+	}
+}
+
+func TestLoadStoreMigrationV1ToV2(t *testing.T) {
+	dir := t.TempDir()
+	dataFile := filepath.Join(dir, ".smart-pac-data.json")
+	legacyJSON := `{
+  "domains": {
+    "googleapis.com": {
+      "probeHost": "clientservices.googleapis.com",
+      "route": "DIRECT",
+      "directMs": 231,
+      "locked": false
+    },
+    "apple.com": {
+      "probeHost": "www.apple.com",
+      "route": "DIRECT",
+      "locked": true
+    }
+  },
+  "stats": {
+    "todayDate": "2026-11-30",
+    "todayRequests": 42
+  }
+}`
+	if err := os.WriteFile(dataFile, []byte(legacyJSON), 0644); err != nil {
+		t.Fatal(err)
 	}
 
-	svc.HandleProxyVisit("alive.splitprobe.com")
+	store := LoadStore(dataFile)
+	if store.SchemaVersion != CurrentSchemaVersion {
+		t.Fatalf("SchemaVersion = %d, want %d", store.SchemaVersion, CurrentSchemaVersion)
+	}
+	if _, hasRoot := store.Domains["googleapis.com"]; hasRoot {
+		t.Fatalf("expected v1 root key googleapis.com to be migrated to exact probeHost")
+	}
+	if _, hasSeed := store.Domains["apple.com"]; hasSeed {
+		t.Fatalf("expected seed direct domain apple.com to be skipped during migration")
+	}
+	entry := store.Domains["clientservices.googleapis.com"]
+	if entry == nil || entry.ProbeHost != "clientservices.googleapis.com" {
+		t.Fatalf("migrated entry mismatch: %+v", entry)
+	}
+}
+
+func TestExactHostIsolation(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.PACFile = filepath.Join(dir, "1180.pac.txt")
+	cfg.DataFile = filepath.Join(dir, ".smart-pac-data.json")
+
+	svc := NewService(cfg, nil)
+	defer svc.Close()
+
 	svc.mu.Lock()
-	gotHost = svc.store.Domains["splitprobe.com"].ProbeHost
+	svc.store.Domains["clientservices.googleapis.com"] = &DomainEntry{
+		ProbeHost: "clientservices.googleapis.com",
+		Route:     strPtr("DIRECT"),
+		DirectMs:  int64Ptr(120),
+	}
 	svc.mu.Unlock()
-	if gotHost != "splitprobe.com" {
-		t.Fatalf("ProbeHost downgraded to %q, want splitprobe.com", gotHost)
+
+	if exit := svc.HandleProxyVisit("clientservices.googleapis.com"); exit != "DIRECT" {
+		t.Fatalf("clientservices.googleapis.com exit = %q, want DIRECT", exit)
+	}
+	if exit := svc.HandleProxyVisit("oauth2.googleapis.com"); exit != "UPSTREAM" {
+		t.Fatalf("oauth2.googleapis.com exit = %q, want UPSTREAM (must not inherit sibling subdomain DIRECT)", exit)
+	}
+}
+
+func TestDialRoutingDirectFailureFallback(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.PACFile = filepath.Join(dir, "1180.pac.txt")
+	cfg.DataFile = filepath.Join(dir, ".smart-pac-data.json")
+
+	mgr, err := outbound.NewManager([]string{"direct://local#Direct"}, "Direct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	svc := NewService(cfg, mgr)
+	defer svc.Close()
+
+	host := "sub.blocked.invalid"
+	svc.mu.Lock()
+	svc.store.Domains[host] = &DomainEntry{
+		ProbeHost: host,
+		Route:     strPtr("DIRECT"),
+	}
+	svc.mu.Unlock()
+
+	// Dialing a host that fails direct immediately calls RecordDirectFailure and attempts upstream fallback.
+	_, _ = svc.DialRouting(context.Background(), "tcp", net.JoinHostPort(host, "443"))
+
+	svc.mu.Lock()
+	entry := svc.store.Domains[host]
+	svc.mu.Unlock()
+	if entry == nil || entry.Route == nil || *entry.Route != "PROXY" || entry.FailStreak != 1 {
+		t.Fatalf("after failed DialRouting, entry = %+v, want route=PROXY failStreak=1", entry)
+	}
+	if exit := svc.HandleProxyVisit(host); exit != "UPSTREAM" {
+		t.Fatalf("after direct failure, HandleProxyVisit = %q, want UPSTREAM", exit)
+	}
+}
+
+func TestStoreLRUPruning(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.PACFile = filepath.Join(dir, "1180.pac.txt")
+	cfg.DataFile = filepath.Join(dir, ".smart-pac-data.json")
+
+	svc := NewService(cfg, nil)
+	defer svc.Close()
+
+	svc.mu.Lock()
+	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	svc.store.Domains["locked-oldest.com"] = &DomainEntry{
+		ProbeHost: "locked-oldest.com",
+		Route:     strPtr("PROXY"),
+		Locked:    true,
+		LastSeen:  strPtr(base.Add(-100 * time.Hour).Format(time.RFC3339)),
+	}
+	for i := 0; i < maxLearnedHosts+15; i++ {
+		h := fmt.Sprintf("host-%04d.example.com", i)
+		svc.store.Domains[h] = &DomainEntry{
+			ProbeHost: h,
+			Route:     strPtr("DIRECT"),
+			LastSeen:  strPtr(base.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)),
+		}
+	}
+	svc.pruneStoreLocked()
+	total := len(svc.store.Domains)
+	_, hasLocked := svc.store.Domains["locked-oldest.com"]
+	_, hasOldestUnlocked := svc.store.Domains["host-0000.example.com"]
+	_, hasNewestUnlocked := svc.store.Domains[fmt.Sprintf("host-%04d.example.com", maxLearnedHosts+14)]
+	svc.mu.Unlock()
+
+	if total != maxLearnedHosts {
+		t.Fatalf("total after prune = %d, want %d", total, maxLearnedHosts)
+	}
+	if !hasLocked {
+		t.Fatalf("locked entry should never be evicted")
+	}
+	if hasOldestUnlocked {
+		t.Fatalf("oldest unlocked entry should be evicted")
+	}
+	if !hasNewestUnlocked {
+		t.Fatalf("newest unlocked entry should be retained")
 	}
 }
