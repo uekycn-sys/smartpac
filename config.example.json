@@ -14,10 +14,10 @@
   "activeNode": "BPB-Example",
   "cfOptimize": {
     "enabled": true,
-    "sampleCount": 160,
-    "concurrency": 40,
+    "sampleCount": 208,
+    "concurrency": 48,
     "timeoutMs": 1800,
-    "topCount": 10,
+    "topCount": 15,
     "refreshIntervalMinutes": 60,
     "cacheFile": ".cf-optimal-ips.json"
   },

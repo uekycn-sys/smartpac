@@ -97,16 +97,16 @@ type Options struct {
 
 func (o Options) withDefaults() Options {
 	if o.SampleCount <= 0 {
-		o.SampleCount = 160
+		o.SampleCount = 208
 	}
 	if o.Concurrency <= 0 {
-		o.Concurrency = 40
+		o.Concurrency = 48
 	}
 	if o.Timeout <= 0 {
 		o.Timeout = 1800 * time.Millisecond
 	}
 	if o.TopCount <= 0 {
-		o.TopCount = 10
+		o.TopCount = 15
 	}
 	if o.RefreshInterval <= 0 {
 		o.RefreshInterval = 60 * time.Minute
@@ -122,26 +122,35 @@ func (o Options) withDefaults() Options {
 
 // IPResult stores benchmark results for a single Cloudflare edge IP.
 type IPResult struct {
-	IP        string  `json:"ip"`
-	LatencyMs int64   `json:"latencyMs"`
-	Colo      string  `json:"colo,omitempty"`
-	LossRate  float64 `json:"lossRate"`
-	TestedAt  string  `json:"testedAt"`
+	IP          string  `json:"ip"`
+	CIDR        string  `json:"cidr,omitempty"`
+	LatencyMs   int64   `json:"latencyMs"`
+	Colo        string  `json:"colo,omitempty"`
+	CountryCode string  `json:"countryCode,omitempty"`
+	Location    string  `json:"location,omitempty"`
+	GeminiSafe  string  `json:"geminiSafe,omitempty"`
+	Crowded     bool    `json:"crowded,omitempty"`
+	LossRate    float64 `json:"lossRate"`
+	TestedAt    string  `json:"testedAt"`
 }
 
 // Snapshot exposes current Cloudflare optimal IP state for the dashboard API.
 type Snapshot struct {
-	Enabled          bool       `json:"enabled"`
-	Scanning         bool       `json:"scanning"`
-	TestHost         string     `json:"testHost,omitempty"`
-	CurrentIP        string     `json:"currentIP"`
-	CurrentColo      string     `json:"currentColo,omitempty"`
-	CurrentLatencyMs *int64     `json:"currentLatencyMs,omitempty"`
-	ManualOverride   bool       `json:"manualOverride"`
-	LastUpdated      *string    `json:"lastUpdated,omitempty"`
-	LastError        string     `json:"lastError,omitempty"`
-	TestedCount      int        `json:"testedCount"`
-	Candidates       []IPResult `json:"candidates"`
+	Enabled            bool       `json:"enabled"`
+	Scanning           bool       `json:"scanning"`
+	TestHost           string     `json:"testHost,omitempty"`
+	CurrentIP          string     `json:"currentIP"`
+	CurrentColo        string     `json:"currentColo,omitempty"`
+	CurrentCountryCode string     `json:"currentCountryCode,omitempty"`
+	CurrentLocation    string     `json:"currentLocation,omitempty"`
+	CurrentGeminiSafe  string     `json:"currentGeminiSafe,omitempty"`
+	CurrentLatencyMs   *int64     `json:"currentLatencyMs,omitempty"`
+	ManualOverride     bool       `json:"manualOverride"`
+	LastUpdated        *string    `json:"lastUpdated,omitempty"`
+	LastError          string     `json:"lastError,omitempty"`
+	TestedCount        int        `json:"testedCount"`
+	CIDRCount          int        `json:"cidrCount"`
+	Candidates         []IPResult `json:"candidates"`
 }
 
 type persistedState struct {
@@ -208,11 +217,10 @@ func isHostInNets(ctx context.Context, host string, nets []*net.IPNet) (bool, er
 
 // Manager discovers, benchmarks, persists, and rotates Cloudflare optimal edge IPs.
 type Manager struct {
-	opts      Options
-	cidrs     []*net.IPNet
-	scanCIDRs []*net.IPNet
-
 	mu             sync.RWMutex
+	opts           Options
+	cidrs          []*net.IPNet
+	scanCIDRs      []*net.IPNet
 	scanning       bool
 	currentIP      string
 	manualOverride bool
@@ -222,6 +230,7 @@ type Manager struct {
 	candidates     []IPResult
 	failCounts     map[string]int
 	onIPChange     func(oldIP, newIP string)
+	optsChangedCh  chan struct{}
 
 	// test hooks (zero values in production)
 	probePort          string
@@ -232,23 +241,106 @@ type Manager struct {
 // NewManager creates a Manager and loads any persisted optimal IP cache from disk.
 func NewManager(opts Options) *Manager {
 	opts = opts.withDefaults()
-	cidrs := append([]*net.IPNet(nil), defaultParsedCIDRs...)
-	scanCIDRs := append([]*net.IPNet(nil), defaultParsedScanCIDRs...)
-	if len(opts.CustomCIDRs) > 0 {
-		custom := parseCIDRList(opts.CustomCIDRs)
-		cidrs = append(cidrs, custom...)
-		scanCIDRs = append(scanCIDRs, custom...)
-	}
+	cidrs, scanCIDRs := buildCIDRSets(opts.CustomCIDRs)
 
 	m := &Manager{
-		opts:       opts,
-		cidrs:      cidrs,
-		scanCIDRs:  scanCIDRs,
-		failCounts: make(map[string]int),
-		probePort:  "443",
+		opts:          opts,
+		cidrs:         cidrs,
+		scanCIDRs:     scanCIDRs,
+		failCounts:    make(map[string]int),
+		optsChangedCh: make(chan struct{}, 1),
+		probePort:     "443",
 	}
 	m.loadCache()
 	return m
+}
+
+func buildCIDRSets(customCIDRs []string) (allCIDRs []*net.IPNet, scanCIDRs []*net.IPNet) {
+	allCIDRs = append([]*net.IPNet(nil), defaultParsedCIDRs...)
+	scanCIDRs = append([]*net.IPNet(nil), defaultParsedScanCIDRs...)
+	if len(customCIDRs) > 0 {
+		custom := parseCIDRList(customCIDRs)
+		allCIDRs = append(allCIDRs, custom...)
+		scanCIDRs = append(scanCIDRs, custom...)
+	}
+	return allCIDRs, scanCIDRs
+}
+
+// UpdateOptions dynamically updates Cloudflare optimal IP settings in a thread-safe way.
+func (m *Manager) UpdateOptions(opts Options) {
+	opts = opts.withDefaults()
+	cidrs, scanCIDRs := buildCIDRSets(opts.CustomCIDRs)
+
+	m.mu.Lock()
+	wasEnabled := m.opts.Enabled
+	if opts.CacheFile == "" {
+		opts.CacheFile = m.opts.CacheFile
+	}
+	if opts.TestHost == "" {
+		opts.TestHost = m.opts.TestHost
+	}
+	m.opts = opts
+	m.cidrs = cidrs
+	m.scanCIDRs = scanCIDRs
+	for i := range m.candidates {
+		m.enrichResultLocked(&m.candidates[i])
+	}
+	m.mu.Unlock()
+
+	select {
+	case m.optsChangedCh <- struct{}{}:
+	default:
+	}
+
+	if opts.Enabled && (!wasEnabled || m.needsInitialScan()) {
+		m.TriggerScan()
+	}
+}
+
+// MatchCIDR returns the matching CIDR string for ipStr, or "".
+func (m *Manager) MatchCIDR(ipStr string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.matchCIDRLocked(ipStr)
+}
+
+func (m *Manager) matchCIDRLocked(ipStr string) string {
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if ip == nil {
+		return ""
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return ""
+	}
+	for _, n := range m.scanCIDRs {
+		if n.Contains(ip4) {
+			return n.String()
+		}
+	}
+	for _, n := range m.cidrs {
+		if n.Contains(ip4) {
+			return n.String()
+		}
+	}
+	return ""
+}
+
+func (m *Manager) enrichResultLocked(r *IPResult) {
+	if r == nil {
+		return
+	}
+	if r.CIDR == "" {
+		r.CIDR = m.matchCIDRLocked(r.IP)
+	}
+	r.Crowded = IsCrowdedCIDR(r.CIDR)
+	if info, ok := LookupColo(r.Colo); ok {
+		r.CountryCode = info.CountryCode
+		r.Location = FormatLocation(info)
+		r.GeminiSafe = GeminiSafety(info.CountryCode)
+	} else {
+		r.GeminiSafe = GeminiSafety(r.CountryCode)
+	}
 }
 
 // SetTestHost dynamically updates the SNI/Host used for /cdn-cgi/trace probing.
@@ -281,10 +373,14 @@ func (m *Manager) SetOnIPChange(fn func(oldIP, newIP string)) {
 
 // IsCloudflareHost checks whether host (IP or domain) points to Cloudflare IP ranges.
 func (m *Manager) IsCloudflareHost(ctx context.Context, host string) (bool, error) {
-	if m.lookupHostFn != nil {
-		return m.lookupHostFn(ctx, host)
+	m.mu.RLock()
+	fn := m.lookupHostFn
+	cidrs := m.cidrs
+	m.mu.RUnlock()
+	if fn != nil {
+		return fn(ctx, host)
 	}
-	return isHostInNets(ctx, host, m.cidrs)
+	return isHostInNets(ctx, host, cidrs)
 }
 
 // CurrentIP returns the currently selected optimal IP, or "" if disabled/unavailable.
@@ -299,27 +395,39 @@ func (m *Manager) CurrentIP() string {
 
 // Start runs an initial scan if needed and schedules periodic background refreshes until ctx is cancelled.
 func (m *Manager) Start(ctx context.Context) {
-	if !m.opts.Enabled {
-		return
-	}
+	m.mu.RLock()
+	enabled := m.opts.Enabled
+	interval := m.opts.RefreshInterval
+	m.mu.RUnlock()
 
-	if m.needsInitialScan() {
+	if enabled && m.needsInitialScan() {
 		m.TriggerScan()
 	}
 
-	if m.opts.RefreshInterval <= 0 {
-		<-ctx.Done()
-		return
+	if interval <= 0 {
+		interval = 60 * time.Minute
 	}
-
-	ticker := time.NewTicker(m.opts.RefreshInterval)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-m.optsChangedCh:
+			m.mu.RLock()
+			nextInterval := m.opts.RefreshInterval
+			m.mu.RUnlock()
+			if nextInterval <= 0 {
+				nextInterval = 60 * time.Minute
+			}
+			ticker.Reset(nextInterval)
 		case <-ticker.C:
-			m.TriggerScan()
+			m.mu.RLock()
+			en := m.opts.Enabled
+			m.mu.RUnlock()
+			if en {
+				m.TriggerScan()
+			}
 		}
 	}
 }
@@ -339,10 +447,11 @@ func (m *Manager) needsInitialScan() bool {
 
 // TriggerScan launches an asynchronous Cloudflare optimal IP scan if one is not already running.
 func (m *Manager) TriggerScan() bool {
+	m.mu.Lock()
 	if !m.opts.Enabled {
+		m.mu.Unlock()
 		return false
 	}
-	m.mu.Lock()
 	if m.scanning {
 		m.mu.Unlock()
 		return false
@@ -405,7 +514,7 @@ func (m *Manager) ReportSuccess(ip string) {
 
 // ReportFailure records a dial failure for ip and rotates to the next candidate after 3 consecutive failures.
 func (m *Manager) ReportFailure(ip string) {
-	if ip == "" || !m.opts.Enabled {
+	if ip == "" {
 		return
 	}
 
@@ -414,6 +523,10 @@ func (m *Manager) ReportFailure(ip string) {
 	triggerRescan := false
 
 	m.mu.Lock()
+	if !m.opts.Enabled {
+		m.mu.Unlock()
+		return
+	}
 	m.failCounts[ip]++
 	if ip == m.currentIP && m.failCounts[ip] >= 3 {
 		oldIP = m.currentIP
@@ -458,29 +571,39 @@ func (m *Manager) Snapshot() Snapshot {
 	cands := make([]IPResult, len(m.candidates))
 	copy(cands, m.candidates)
 
-	var colo string
+	var colo, countryCode, location, geminiSafe string
 	var lat *int64
 	for _, c := range cands {
 		if c.IP == m.currentIP {
 			colo = c.Colo
+			countryCode = c.CountryCode
+			location = c.Location
+			geminiSafe = c.GeminiSafe
 			v := c.LatencyMs
 			lat = &v
 			break
 		}
 	}
+	if geminiSafe == "" && m.currentIP != "" {
+		geminiSafe = GeminiSafety(countryCode)
+	}
 
 	return Snapshot{
-		Enabled:          m.opts.Enabled,
-		Scanning:         m.scanning,
-		TestHost:         m.opts.TestHost,
-		CurrentIP:        m.currentIP,
-		CurrentColo:      colo,
-		CurrentLatencyMs: lat,
-		ManualOverride:   m.manualOverride,
-		LastUpdated:      m.lastUpdated,
-		LastError:        m.lastError,
-		TestedCount:      m.testedCount,
-		Candidates:       cands,
+		Enabled:            m.opts.Enabled,
+		Scanning:           m.scanning,
+		TestHost:           m.opts.TestHost,
+		CurrentIP:          m.currentIP,
+		CurrentColo:        colo,
+		CurrentCountryCode: countryCode,
+		CurrentLocation:    location,
+		CurrentGeminiSafe:  geminiSafe,
+		CurrentLatencyMs:   lat,
+		ManualOverride:     m.manualOverride,
+		LastUpdated:        m.lastUpdated,
+		LastError:          m.lastError,
+		TestedCount:        m.testedCount,
+		CIDRCount:          len(m.scanCIDRs),
+		Candidates:         cands,
 	}
 }
 
@@ -489,7 +612,10 @@ func (m *Manager) runScan(ctx context.Context) {
 	stage1 := m.probeBatch(ctx, samples)
 
 	sort.Slice(stage1, func(i, j int) bool {
-		return stage1[i].LatencyMs < stage1[j].LatencyMs
+		if stage1[i].LatencyMs != stage1[j].LatencyMs {
+			return stage1[i].LatencyMs < stage1[j].LatencyMs
+		}
+		return stage1[i].IP < stage1[j].IP
 	})
 
 	nowISO := time.Now().UTC().Format(time.RFC3339)
@@ -503,13 +629,22 @@ func (m *Manager) runScan(ctx context.Context) {
 		return
 	}
 
-	// Stage 2: re-probe top candidates twice more (3 total samples) to evaluate jitter and packet loss.
-	topN := min(12, len(stage1))
+	m.mu.RLock()
+	topCount := m.opts.TopCount
+	for i := range stage1 {
+		m.enrichResultLocked(&stage1[i])
+	}
+	m.mu.RUnlock()
+
+	// Stage 2: pick diverse candidates across PoPs and CIDRs and re-probe twice more (3 total samples).
+	stage2Limit := max(26, topCount*2)
+	diverseStage1 := selectDiverseResults(stage1, stage2Limit, 3, max(4, stage2Limit/3))
+	topN := len(diverseStage1)
 	topIPs := make([]string, topN)
 	firstRound := make(map[string]IPResult, topN)
 	for i := 0; i < topN; i++ {
-		topIPs[i] = stage1[i].IP
-		firstRound[stage1[i].IP] = stage1[i]
+		topIPs[i] = diverseStage1[i].IP
+		firstRound[diverseStage1[i].IP] = diverseStage1[i]
 	}
 
 	type agg struct {
@@ -538,7 +673,7 @@ func (m *Manager) runScan(ctx context.Context) {
 		}
 	}
 
-	finalResults := make([]IPResult, 0, topN)
+	allResults := make([]IPResult, 0, topN)
 	for _, ip := range topIPs {
 		st := stats[ip]
 		if st.ok == 0 {
@@ -549,7 +684,7 @@ func (m *Manager) runScan(ctx context.Context) {
 			avgMs = 1
 		}
 		lossRate := float64(3-st.ok) / 3.0
-		finalResults = append(finalResults, IPResult{
+		allResults = append(allResults, IPResult{
 			IP:        ip,
 			LatencyMs: avgMs,
 			Colo:      st.colo,
@@ -558,19 +693,24 @@ func (m *Manager) runScan(ctx context.Context) {
 		})
 	}
 
-	sort.Slice(finalResults, func(i, j int) bool {
-		if finalResults[i].LossRate != finalResults[j].LossRate {
-			return finalResults[i].LossRate < finalResults[j].LossRate
+	m.mu.RLock()
+	for i := range allResults {
+		m.enrichResultLocked(&allResults[i])
+	}
+	m.mu.RUnlock()
+
+	sort.Slice(allResults, func(i, j int) bool {
+		if allResults[i].LossRate != allResults[j].LossRate {
+			return allResults[i].LossRate < allResults[j].LossRate
 		}
-		if finalResults[i].LatencyMs != finalResults[j].LatencyMs {
-			return finalResults[i].LatencyMs < finalResults[j].LatencyMs
+		if allResults[i].LatencyMs != allResults[j].LatencyMs {
+			return allResults[i].LatencyMs < allResults[j].LatencyMs
 		}
-		return finalResults[i].IP < finalResults[j].IP
+		return allResults[i].IP < allResults[j].IP
 	})
 
-	if len(finalResults) > m.opts.TopCount {
-		finalResults = finalResults[:m.opts.TopCount]
-	}
+	maxCrowded := max(2, topCount/5)
+	finalResults := selectDiverseResults(allResults, topCount, 2, maxCrowded)
 
 	stage1OK := make(map[string]bool, len(stage1))
 	for _, r := range stage1 {
@@ -590,7 +730,7 @@ func (m *Manager) runScan(ctx context.Context) {
 			// Keep healthy manually pinned IP
 		} else {
 			m.manualOverride = false
-			m.currentIP = finalResults[0].IP
+			m.currentIP = pickBestAutoIP(finalResults)
 		}
 	}
 	newIP := m.currentIP
@@ -599,19 +739,229 @@ func (m *Manager) runScan(ctx context.Context) {
 	m.mu.Unlock()
 
 	if len(finalResults) > 0 {
-		log.Printf("[cfip] scan complete (%d/%d reachable): best=%s (%dms, colo=%s)",
-			len(stage1), len(samples), finalResults[0].IP, finalResults[0].LatencyMs, finalResults[0].Colo)
+		best := finalResults[0]
+		for _, c := range finalResults {
+			if c.IP == newIP {
+				best = c
+				break
+			}
+		}
+		log.Printf("[cfip] scan complete (%d/%d reachable): selected=%s (%dms, colo=%s, loc=%s, cidr=%s)",
+			len(stage1), len(samples), best.IP, best.LatencyMs, best.Colo, best.Location, best.CIDR)
 	}
 	if oldIP != newIP && newIP != "" && cb != nil {
 		go cb(oldIP, newIP)
 	}
 }
 
+func slash24Key(ipStr string) string {
+	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	if ip == nil {
+		return ""
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return ""
+	}
+	return fmt.Sprintf("%d.%d.%d", ip4[0], ip4[1], ip4[2])
+}
+
+func selectDiverseResults(sorted []IPResult, limit, maxPerCIDR, maxCrowded int) []IPResult {
+	if limit <= 0 || len(sorted) == 0 {
+		return nil
+	}
+	if len(sorted) <= limit {
+		out := make([]IPResult, len(sorted))
+		copy(out, sorted)
+		return out
+	}
+
+	selected := make([]IPResult, 0, limit)
+	usedIP := make(map[string]bool, limit)
+	usedSlash24 := make(map[string]bool, limit)
+	cidrCounts := make(map[string]int, 16)
+	crowdedCount := 0
+
+	canAdd := func(r IPResult, enforceCIDR, enforceCrowded, enforceSlash24 bool) bool {
+		if usedIP[r.IP] {
+			return false
+		}
+		if enforceCrowded && r.Crowded && crowdedCount >= maxCrowded {
+			return false
+		}
+		if enforceCIDR && r.CIDR != "" && cidrCounts[r.CIDR] >= maxPerCIDR {
+			return false
+		}
+		if enforceSlash24 {
+			if s24 := slash24Key(r.IP); s24 != "" && usedSlash24[s24] {
+				return false
+			}
+		}
+		return true
+	}
+
+	add := func(r IPResult) {
+		selected = append(selected, r)
+		usedIP[r.IP] = true
+		if r.CIDR != "" {
+			cidrCounts[r.CIDR]++
+		}
+		if r.Crowded {
+			crowdedCount++
+		}
+		if s24 := slash24Key(r.IP); s24 != "" {
+			usedSlash24[s24] = true
+		}
+	}
+
+	// Pass 1a: Best IP per distinct Colo (preferring non-crowded within the same Colo).
+	bestNonCrowdedByColo := make(map[string]IPResult)
+	firstByColo := make(map[string]IPResult)
+	coloOrder := make([]string, 0, 16)
+	for _, r := range sorted {
+		if r.Colo == "" {
+			continue
+		}
+		if _, seen := firstByColo[r.Colo]; !seen {
+			firstByColo[r.Colo] = r
+			coloOrder = append(coloOrder, r.Colo)
+		}
+		if !r.Crowded {
+			if _, seen := bestNonCrowdedByColo[r.Colo]; !seen {
+				bestNonCrowdedByColo[r.Colo] = r
+			}
+		}
+	}
+	for _, colo := range coloOrder {
+		if len(selected) >= limit {
+			break
+		}
+		pick := firstByColo[colo]
+		if nc, ok := bestNonCrowdedByColo[colo]; ok {
+			pick = nc
+		}
+		if canAdd(pick, true, true, false) {
+			add(pick)
+		}
+	}
+
+	// Pass 1b: Best IP per distinct CIDR (preferring non-crowded CIDRs first).
+	for _, wantCrowded := range []bool{false, true} {
+		for _, r := range sorted {
+			if len(selected) >= limit {
+				break
+			}
+			if r.Crowded != wantCrowded || r.CIDR == "" || cidrCounts[r.CIDR] > 0 {
+				continue
+			}
+			if canAdd(r, true, true, false) {
+				add(r)
+			}
+		}
+	}
+
+	// Pass 2: Fill remaining slots respecting per-CIDR cap, crowded cap, and distinct /24 prefixes.
+	for _, enforceS24 := range []bool{true, false} {
+		for _, r := range sorted {
+			if len(selected) >= limit {
+				break
+			}
+			if canAdd(r, true, true, enforceS24) {
+				add(r)
+			}
+		}
+	}
+
+	// Pass 3: Relax crowded cap, then relax per-CIDR cap if still under limit.
+	for _, r := range sorted {
+		if len(selected) >= limit {
+			break
+		}
+		if canAdd(r, true, false, false) {
+			add(r)
+		}
+	}
+	for _, r := range sorted {
+		if len(selected) >= limit {
+			break
+		}
+		if canAdd(r, false, false, false) {
+			add(r)
+		}
+	}
+
+	sort.Slice(selected, func(i, j int) bool {
+		if selected[i].LossRate != selected[j].LossRate {
+			return selected[i].LossRate < selected[j].LossRate
+		}
+		if selected[i].LatencyMs != selected[j].LatencyMs {
+			return selected[i].LatencyMs < selected[j].LatencyMs
+		}
+		return selected[i].IP < selected[j].IP
+	})
+	return selected
+}
+
+func pickBestAutoIP(results []IPResult) string {
+	if len(results) == 0 {
+		return ""
+	}
+	minLoss := results[0].LossRate
+	for _, r := range results {
+		if r.LossRate < minLoss {
+			minLoss = r.LossRate
+		}
+	}
+
+	var bestLoss []IPResult
+	for _, r := range results {
+		if r.LossRate == minLoss {
+			bestLoss = append(bestLoss, r)
+		}
+	}
+	if len(bestLoss) == 0 {
+		return results[0].IP
+	}
+
+	var nonRestricted []IPResult
+	for _, r := range bestLoss {
+		if r.GeminiSafe != "restricted" {
+			nonRestricted = append(nonRestricted, r)
+		}
+	}
+	pool := bestLoss
+	if len(nonRestricted) > 0 {
+		pool = nonRestricted
+	}
+
+	fastest := pool[0]
+	for _, r := range pool[1:] {
+		if r.LatencyMs < fastest.LatencyMs {
+			fastest = r
+		}
+	}
+	if !fastest.Crowded {
+		return fastest.IP
+	}
+	for _, r := range pool {
+		if !r.Crowded && r.LatencyMs <= fastest.LatencyMs+60 {
+			return r.IP
+		}
+	}
+	return fastest.IP
+}
+
 func (m *Manager) probeBatch(ctx context.Context, ips []string) []IPResult {
 	if len(ips) == 0 {
 		return nil
 	}
-	workers := min(m.opts.Concurrency, len(ips))
+	m.mu.RLock()
+	conc := m.opts.Concurrency
+	m.mu.RUnlock()
+	if conc <= 0 {
+		conc = 48
+	}
+	workers := min(conc, len(ips))
 	jobs := make(chan string, len(ips))
 	for _, ip := range ips {
 		jobs <- ip
@@ -643,11 +993,24 @@ func (m *Manager) probeBatch(ctx context.Context, ips []string) []IPResult {
 
 func (m *Manager) probeOneIP(ctx context.Context, ip string) (IPResult, error) {
 	start := time.Now()
-	probeCtx, cancel := context.WithTimeout(ctx, m.opts.Timeout)
+	m.mu.RLock()
+	timeout := m.opts.Timeout
+	probePort := m.probePort
+	insecureSkip := m.insecureSkipVerify
+	testHost := m.opts.TestHost
+	m.mu.RUnlock()
+	if timeout <= 0 {
+		timeout = 1800 * time.Millisecond
+	}
+	if testHost == "" {
+		testHost = "speed.cloudflare.com"
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	d := &net.Dialer{Timeout: m.opts.Timeout}
-	rawConn, err := d.DialContext(probeCtx, "tcp", net.JoinHostPort(ip, m.probePort))
+	d := &net.Dialer{Timeout: timeout}
+	rawConn, err := d.DialContext(probeCtx, "tcp", net.JoinHostPort(ip, probePort))
 	if err != nil {
 		return IPResult{}, err
 	}
@@ -657,11 +1020,10 @@ func (m *Manager) probeOneIP(ctx context.Context, ip string) (IPResult, error) {
 		_ = rawConn.SetDeadline(deadline)
 	}
 
-	testHost := m.getTestHost()
 	tlsConn := tls.Client(rawConn, &tls.Config{
 		ServerName:         testHost,
 		NextProtos:         []string{"http/1.1"},
-		InsecureSkipVerify: m.insecureSkipVerify,
+		InsecureSkipVerify: insecureSkip,
 	})
 	if err := tlsConn.HandshakeContext(probeCtx); err != nil {
 		return IPResult{}, err
@@ -720,87 +1082,97 @@ func extractTraceField(body, key string) string {
 }
 
 func (m *Manager) sampleCandidateIPs() []string {
-	seen := make(map[string]struct{}, m.opts.SampleCount+16)
-	out := make([]string, 0, m.opts.SampleCount+16)
-
-	addIP := func(ip string) {
-		if ip == "" {
-			return
-		}
-		if _, ok := seen[ip]; ok {
-			return
-		}
-		seen[ip] = struct{}{}
-		out = append(out, ip)
-	}
-
 	m.mu.RLock()
-	if m.currentIP != "" {
-		addIP(m.currentIP)
+	sampleCount := m.opts.SampleCount
+	if sampleCount <= 0 {
+		sampleCount = 208
 	}
-	for i, c := range m.candidates {
-		if i >= 10 {
-			break
-		}
-		addIP(c.IP)
-	}
+	currentIP := m.currentIP
+	prevCands := make([]IPResult, len(m.candidates))
+	copy(prevCands, m.candidates)
+	scanCIDRs := make([]*net.IPNet, len(m.scanCIDRs))
+	copy(scanCIDRs, m.scanCIDRs)
 	m.mu.RUnlock()
 
-	if len(m.scanCIDRs) == 0 {
-		return out
+	seen := make(map[string]struct{}, sampleCount+16)
+	seenSlash24 := make(map[string]struct{}, sampleCount+16)
+	out := make([]string, 0, sampleCount+16)
+
+	addIP := func(ip string) bool {
+		if ip == "" {
+			return false
+		}
+		if _, ok := seen[ip]; ok {
+			return false
+		}
+		seen[ip] = struct{}{}
+		if s24 := slash24Key(ip); s24 != "" {
+			seenSlash24[s24] = struct{}{}
+		}
+		out = append(out, ip)
+		return true
 	}
 
-	// Build CIDR weights capped to avoid one /13 completely starving smaller ranges.
-	type weightedNet struct {
-		net    *net.IPNet
-		weight int
+	if currentIP != "" {
+		addIP(currentIP)
 	}
-	wnets := make([]weightedNet, 0, len(m.scanCIDRs))
-	totalWeight := 0
-	for _, n := range m.scanCIDRs {
-		ones, bits := n.Mask.Size()
-		if bits != 32 {
-			continue
-		}
-		hostBits := bits - ones
-		w := 1
-		if hostBits > 8 {
-			w = min(1<<(hostBits-8), 64)
-		}
-		wnets = append(wnets, weightedNet{net: n, weight: w})
-		totalWeight += w
-	}
-	if len(wnets) == 0 {
-		return out
-	}
-
-	// Guarantee at least one sample per CIDR first, then sample proportionally up to SampleCount.
-	for _, wn := range wnets {
-		if len(out) >= m.opts.SampleCount {
+	seededCIDR := make(map[string]bool)
+	for _, c := range prevCands {
+		if len(out) >= sampleCount {
 			break
 		}
-		if ip := randomUsableIP(wn.net); ip != "" {
-			addIP(ip)
+		cidr := c.CIDR
+		if cidr == "" {
+			cidr = m.MatchCIDR(c.IP)
+		}
+		if cidr != "" && seededCIDR[cidr] {
+			continue
+		}
+		if addIP(c.IP) && cidr != "" {
+			seededCIDR[cidr] = true
 		}
 	}
 
-	maxAttempts := m.opts.SampleCount * 6
-	for attempts := 0; len(out) < m.opts.SampleCount && attempts < maxAttempts; attempts++ {
-		pick := rand.IntN(totalWeight)
-		acc := 0
-		var chosen *net.IPNet
-		for _, wn := range wnets {
-			acc += wn.weight
-			if pick < acc {
-				chosen = wn.net
+	if len(scanCIDRs) == 0 {
+		return out
+	}
+
+	// Shuffle CIDR order each scan, then sample uniformly round-robin across ALL CIDRs
+	// while preferring distinct /24 subnets so 104.x ranges never crowd out other blocks.
+	rand.Shuffle(len(scanCIDRs), func(i, j int) {
+		scanCIDRs[i], scanCIDRs[j] = scanCIDRs[j], scanCIDRs[i]
+	})
+
+	maxRounds := (sampleCount/len(scanCIDRs) + 3) * 2
+	for round := 0; len(out) < sampleCount && round < maxRounds; round++ {
+		addedThisRound := false
+		for _, n := range scanCIDRs {
+			if len(out) >= sampleCount {
 				break
 			}
+			var picked string
+			for attempt := 0; attempt < 6; attempt++ {
+				ip := randomUsableIP(n)
+				if ip == "" {
+					break
+				}
+				if _, dup := seen[ip]; dup {
+					continue
+				}
+				if s24 := slash24Key(ip); s24 != "" {
+					if _, dup24 := seenSlash24[s24]; dup24 && attempt < 4 {
+						continue
+					}
+				}
+				picked = ip
+				break
+			}
+			if picked != "" && addIP(picked) {
+				addedThisRound = true
+			}
 		}
-		if chosen == nil {
-			chosen = wnets[0].net
-		}
-		if ip := randomUsableIP(chosen); ip != "" {
-			addIP(ip)
+		if !addedThisRound {
+			break
 		}
 	}
 	return out
@@ -838,10 +1210,14 @@ func randomUsableIP(n *net.IPNet) string {
 }
 
 func (m *Manager) loadCache() {
-	if m.opts.CacheFile == "" {
+	m.mu.RLock()
+	cacheFile := m.opts.CacheFile
+	testHost := m.opts.TestHost
+	m.mu.RUnlock()
+	if cacheFile == "" {
 		return
 	}
-	raw, err := os.ReadFile(m.opts.CacheFile)
+	raw, err := os.ReadFile(cacheFile)
 	if err != nil {
 		return
 	}
@@ -849,7 +1225,7 @@ func (m *Manager) loadCache() {
 	if err := json.Unmarshal(raw, &st); err != nil {
 		return
 	}
-	if (st.TestHost != "" && st.TestHost != m.opts.TestHost) || (st.TestHost == "" && m.opts.TestHost != "speed.cloudflare.com") {
+	if (st.TestHost != "" && st.TestHost != testHost) || (st.TestHost == "" && testHost != "speed.cloudflare.com") {
 		return
 	}
 	m.mu.Lock()
@@ -858,6 +1234,9 @@ func (m *Manager) loadCache() {
 	m.lastUpdated = st.LastUpdated
 	m.testedCount = st.TestedCount
 	m.candidates = st.Candidates
+	for i := range m.candidates {
+		m.enrichResultLocked(&m.candidates[i])
+	}
 	m.mu.Unlock()
 }
 

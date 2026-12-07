@@ -13,6 +13,12 @@ Cross-platform Go proxy client (**Windows / macOS / Linux**) supporting **VLESS 
   - **Mixed Proxy (`127.0.0.1:1180`)**: Single port serving **SOCKS5** (RFC 1928, remote domain resolution), **HTTP** proxy, and **HTTPS CONNECT** tunnel.
   - **HTTPS TLS Proxy (optional `--https-listen 127.0.0.1:1182`)**: TLS-wrapped HTTPS proxy listener with custom or auto-generated ECDSA certificate.
   - **Smart PAC Learner + PAC Server + Dashboard (`127.0.0.1:1181`)**: Serves `http://127.0.0.1:1181/1180.pac.txt` and Web UI `http://127.0.0.1:1181/`, while acting as the fallback learner proxy for unknown `.com` domains.
+- **Zero-Config Startup & Web Configuration**:
+  - Run `smartpac` directly without any `config.json` — it automatically creates/persists settings in `config.json` (next to the binary or in the OS user config directory) and opens the Web Dashboard (`http://127.0.0.1:1181/`) automatically on Windows / first run.
+  - Use `-silent` to launch silently in the background (or toggle **开机静默启动** and **系统 PAC 代理** directly inside the Web Dashboard).
+- **Dispersed Cloudflare Optimal IP (`cfip`) with Geolocation & Gemini Risk Hints**:
+  - Uniformly samples across all non-restricted Cloudflare CIDR blocks (avoiding `104.x` over-concentration) and enforces CIDR/PoP diversity in the candidate table.
+  - Annotates every candidate IP and outbound exit IP with PoP region/country/city and Gemini region risk (`safe` vs `restricted`), helping avoid risk-flagged regions.
 - **Self-Learning Smart PAC Engine**:
   - Strict ES5 `FindProxyForURL(url, host)` compiler (`1180.pac.txt`) with zero blocking DNS calls.
   - L0-L4 classification (LAN/loopback -> `DIRECT`, public IP -> `UPSTREAM`, `.cn` & seed domains -> `DIRECT`, unknown `.com` -> `LEARNER`, other TLDs -> `UPSTREAM`).
@@ -20,6 +26,18 @@ Cross-platform Go proxy client (**Windows / macOS / Linux**) supporting **VLESS 
   - Periodic background recheck scanner + Web UI to switch/test/add/remove outbound nodes and lock/recheck domains.
 
 ## Quick Start
+
+### Zero-Config (Recommended)
+
+Download the binary for your OS and run it directly — **no config file required**:
+
+```bash
+./smartpac
+```
+
+It opens `http://127.0.0.1:1181/` automatically where you can paste `vless://` / `hysteria2://` links, enable **系统 PAC 代理** (Windows), and turn on **开机静默启动**. Pass `-silent` to start in the background without opening a browser tab.
+
+### CLI / Config File (Optional)
 
 1. Copy `config.example.json` to `config.json` and put your real `vless://` / `hysteria2://` URIs in `nodes` (note: `config.json` is gitignored):
 

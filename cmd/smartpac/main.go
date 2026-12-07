@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/uekycn-sys/smartpac/internal/autostart"
 	"github.com/uekycn-sys/smartpac/internal/cfip"
 	"github.com/uekycn-sys/smartpac/internal/config"
 	"github.com/uekycn-sys/smartpac/internal/inbound/httpproxy"
@@ -23,6 +25,7 @@ import (
 	"github.com/uekycn-sys/smartpac/internal/outbound"
 	"github.com/uekycn-sys/smartpac/internal/outbound/vless"
 	"github.com/uekycn-sys/smartpac/internal/smartpac"
+	"github.com/uekycn-sys/smartpac/internal/sysproxy"
 
 	// Register built-in outbound protocols.
 	_ "github.com/uekycn-sys/smartpac/internal/outbound/direct"
@@ -58,11 +61,12 @@ func main() {
 		dataFile    string
 		logFile     string
 		initPAC     bool
+		silent      bool
 		showVersion bool
 		uris        multiStringFlag
 	)
 
-	flag.StringVar(&configPath, "c", "", "Path to JSON config file (defaults to config.json if present)")
+	flag.StringVar(&configPath, "c", "", "Path to JSON config file (optional; defaults to auto-resolved config.json)")
 	flag.Var(&uris, "u", "Outbound proxy URI (repeatable, e.g. vless://... or hysteria2://...)")
 	flag.StringVar(&proxyListen, "proxy-listen", "", "Local SOCKS5/HTTP/HTTPS-CONNECT mixed proxy listen address (default 127.0.0.1:1180)")
 	flag.StringVar(&httpsListen, "https-listen", "", "Optional local TLS-wrapped HTTPS proxy listen address (e.g. 127.0.0.1:1182)")
@@ -71,6 +75,7 @@ func main() {
 	flag.StringVar(&dataFile, "data-file", "", "Smart PAC state JSON file path (default .smart-pac-data.json)")
 	flag.StringVar(&logFile, "log-file", defaultLogFile, "Optional log file path (defaults to smartpac.log on Windows)")
 	flag.BoolVar(&initPAC, "init-pac", false, "Generate baseline PAC file and exit")
+	flag.BoolVar(&silent, "silent", false, "Start silently in background without opening the web dashboard")
 	flag.BoolVar(&showVersion, "version", false, "Print version and supported outbound protocols")
 	flag.Parse()
 
@@ -79,22 +84,29 @@ func main() {
 		return
 	}
 
-	resolvedCfgPath := configPath
-	if resolvedCfgPath == "" {
-		if _, err := os.Stat("config.json"); err == nil {
-			resolvedCfgPath = "config.json"
-		} else if exePath, err := os.Executable(); err == nil {
-			exeDir := filepath.Dir(exePath)
-			if _, err := os.Stat(filepath.Join(exeDir, "config.json")); err == nil {
-				_ = os.Chdir(exeDir)
-				resolvedCfgPath = "config.json"
-			}
+	resolvedCfgPath, workDir, explicitCfg := config.ResolveDefaultConfigPath(configPath)
+	if workDir != "" {
+		_ = os.MkdirAll(workDir, 0755)
+		_ = os.Chdir(workDir)
+	}
+	absCfgPath := resolvedCfgPath
+	if resolvedCfgPath != "" {
+		if abs, aerr := filepath.Abs(resolvedCfgPath); aerr == nil {
+			absCfgPath = abs
 		}
 	}
 
 	logOut := setupLogging(logFile)
 
-	cfg, err := config.Load(resolvedCfgPath)
+	var (
+		cfg *config.Config
+		err error
+	)
+	if explicitCfg {
+		cfg, err = config.Load(resolvedCfgPath)
+	} else {
+		cfg, _, err = config.LoadOrDefault(resolvedCfgPath)
+	}
 	if err != nil {
 		log.Fatalf("[smartpac] failed to load config %q: %v", resolvedCfgPath, err)
 	}
@@ -135,6 +147,15 @@ func main() {
 		return
 	}
 
+	lnHost, lnPort := config.SplitHostPortOrDefault(cfg.PACListen, "127.0.0.1", "1181")
+	dashBase := "http://" + net.JoinHostPort(dashboardHost(lnHost), lnPort)
+	pacURL := dashBase + "/1180.pac.txt"
+
+	if !silent && isDashboardAlive(dashBase) {
+		openBrowser(dashBase + "/")
+		return
+	}
+
 	cfTestHost := strings.TrimSpace(cfg.CFOptimize.TestHost)
 	if cfTestHost == "" {
 		cfTestHost = vless.ExtractCFTestHost(cfg.Nodes)
@@ -164,21 +185,6 @@ func main() {
 			log.Printf("[smartpac] CF optimal IP updated (%s -> %s), closed %d active connections", oldIP, newIP, closed)
 		}
 	})
-
-	if resolvedCfgPath != "" {
-		mgr.SetOnChange(func(activeName string, allURIs []string) {
-			cfg.ActiveNode = activeName
-			cfg.Nodes = allURIs
-			if strings.TrimSpace(cfg.CFOptimize.TestHost) == "" {
-				if host := vless.ExtractCFTestHost(allURIs); host != "" {
-					cfipMgr.SetTestHost(host)
-				}
-			}
-			if err := cfg.Save(resolvedCfgPath); err != nil {
-				log.Printf("[smartpac] warning: failed to save config %s: %v", resolvedCfgPath, err)
-			}
-		})
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -214,12 +220,24 @@ func main() {
 	// 3. Smart PAC Learner + PAC HTTP server + Web Dashboard on cfg.PACListen
 	pacSvc := smartpac.NewService(cfg, mgr)
 	pacSvc.SetCFIPManager(cfipMgr)
+	pacSvc.SetConfigPath(absCfgPath)
+	pacSvc.SetAutostartManager(autostart.New("SmartPAC", "", absCfgPath))
+	pacSvc.SetSysProxyManager(sysproxy.New(pacURL))
+	if absCfgPath != "" {
+		mgr.SetOnChange(func(activeName string, allURIs []string) {
+			pacSvc.SyncOutboundsConfig(activeName, allURIs)
+		})
+	}
 	mgr.RegisterConnResetter(pacSvc.CloseIdleConnections)
 	go func() {
 		if err := pacSvc.Start(ctx); err != nil {
 			errCh <- fmt.Errorf("smart-pac service: %w", err)
 		}
 	}()
+
+	if !silent && (len(cfg.Nodes) == 0 || runtime.GOOS == "windows") {
+		go openDashboardWhenReady(ctx, dashBase)
+	}
 
 	printBanner(logOut, cfg, mgr)
 
@@ -303,4 +321,52 @@ func printBanner(w io.Writer, cfg *config.Config, mgr *outbound.Manager) {
 	fmt.Fprintf(w, "  Smart PAC Proxy : %s (Self-learning HTTP/HTTPS/SOCKS5)\n", cfg.PACListen)
 	fmt.Fprintf(w, "  PAC URL         : http://%s/1180.pac.txt (file: %s)\n", pacBase, cfg.PACFile)
 	fmt.Fprintf(w, "  Web Dashboard   : http://%s/\n", pacBase)
+}
+
+func dashboardHost(host string) string {
+	switch strings.TrimSpace(host) {
+	case "", "0.0.0.0", "::", "[::]":
+		return "127.0.0.1"
+	default:
+		return host
+	}
+}
+
+func isDashboardAlive(baseURL string) bool {
+	client := &http.Client{
+		Timeout:   400 * time.Millisecond,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	resp, err := client.Get(baseURL + "/api/state")
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+func openDashboardWhenReady(ctx context.Context, baseURL string) {
+	client := &http.Client{
+		Timeout:   400 * time.Millisecond,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return
+		}
+		resp, err := client.Get(baseURL + "/api/state")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				openBrowser(baseURL + "/")
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
 }

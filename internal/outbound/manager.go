@@ -3,6 +3,7 @@ package outbound
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,18 @@ import (
 	"sync"
 	"time"
 )
+
+// ExitIPInfo describes the active outbound's public exit IP and geolocation metadata.
+type ExitIPInfo struct {
+	IP          string `json:"ip"`
+	Node        string `json:"node"`
+	LatencyMs   int64  `json:"latencyMs"`
+	CountryCode string `json:"countryCode,omitempty"`
+	Country     string `json:"country,omitempty"`
+	City        string `json:"city,omitempty"`
+	ISP         string `json:"isp,omitempty"`
+	GeminiSafe  string `json:"geminiSafe,omitempty"`
+}
 
 // NodeInfo describes a configured outbound node for display and API responses.
 type NodeInfo struct {
@@ -336,8 +349,21 @@ func (m *Manager) DialContext(ctx context.Context, network, address string) (net
 
 // CheckExitIP queries external IP echo endpoints using a fresh non-pooled connection through the active outbound.
 func (m *Manager) CheckExitIP(ctx context.Context) (ip string, nodeName string, latencyMs int64, err error) {
+	info, err := m.CheckExitIPInfo(ctx)
+	if err != nil {
+		if info != nil {
+			return "", info.Node, 0, err
+		}
+		return "", "", 0, err
+	}
+	return info.IP, info.Node, info.LatencyMs, nil
+}
+
+// CheckExitIPInfo queries external geolocation/IP endpoints using a fresh non-pooled connection through the active outbound.
+func (m *Manager) CheckExitIPInfo(ctx context.Context) (*ExitIPInfo, error) {
 	m.mu.RLock()
 	var ob Outbound
+	var nodeName string
 	for _, n := range m.nodes {
 		if n.name == m.activeName {
 			ob = n.outbound
@@ -352,7 +378,7 @@ func (m *Manager) CheckExitIP(ctx context.Context) (ip string, nodeName string, 
 	m.mu.RUnlock()
 
 	if ob == nil {
-		return "", "", 0, fmt.Errorf("no outbound proxy node configured")
+		return nil, fmt.Errorf("no outbound proxy node configured")
 	}
 
 	client := &http.Client{
@@ -364,12 +390,27 @@ func (m *Manager) CheckExitIP(ctx context.Context) (ip string, nodeName string, 
 	}
 	defer client.CloseIdleConnections()
 
+	// 1. Try ip-api.com (Chinese country/city names + ISP + countryCode)
+	start := time.Now()
+	var lastErr error
+	if info, err := queryIPAPI(ctx, client, nodeName, start); err == nil {
+		return info, nil
+	} else {
+		lastErr = err
+	}
+
+	// 2. Fallback to ipwho.is
+	if info, err := queryIPWhoIs(ctx, client, nodeName, start); err == nil {
+		return info, nil
+	} else {
+		lastErr = err
+	}
+
+	// 3. Fallback to plain IP echo endpoints
 	endpoints := []string{
 		"http://api.ipify.org",
 		"http://checkip.amazonaws.com",
 	}
-	start := time.Now()
-	var lastErr error
 	for _, ep := range endpoints {
 		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, ep, nil)
 		if rerr != nil {
@@ -398,14 +439,132 @@ func (m *Manager) CheckExitIP(ctx context.Context) (ip string, nodeName string, 
 			if ms < 1 {
 				ms = 1
 			}
-			return parsed.String(), nodeName, ms, nil
+			return &ExitIPInfo{
+				IP:         parsed.String(),
+				Node:       nodeName,
+				LatencyMs:  ms,
+				GeminiSafe: exitGeminiSafety(""),
+			}, nil
 		}
 		lastErr = fmt.Errorf("invalid IP response from %s: %q", ep, candidate)
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("failed to determine exit IP")
 	}
-	return "", nodeName, 0, lastErr
+	return &ExitIPInfo{Node: nodeName}, lastErr
+}
+
+func queryIPAPI(ctx context.Context, client *http.Client, nodeName string, start time.Time) (*ExitIPInfo, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://ip-api.com/json/?fields=status,country,countryCode,city,isp,query&lang=zh-CN", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "smartpac-exitcheck/1.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("ip-api returned HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Status      string `json:"status"`
+		Country     string `json:"country"`
+		CountryCode string `json:"countryCode"`
+		City        string `json:"city"`
+		ISP         string `json:"isp"`
+		Query       string `json:"query"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&payload); err != nil {
+		return nil, err
+	}
+	if payload.Status != "success" {
+		return nil, fmt.Errorf("ip-api status=%q", payload.Status)
+	}
+	parsed := net.ParseIP(strings.TrimSpace(payload.Query))
+	if parsed == nil {
+		return nil, fmt.Errorf("ip-api invalid IP %q", payload.Query)
+	}
+	ms := time.Since(start).Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	cc := strings.ToUpper(strings.TrimSpace(payload.CountryCode))
+	return &ExitIPInfo{
+		IP:          parsed.String(),
+		Node:        nodeName,
+		LatencyMs:   ms,
+		CountryCode: cc,
+		Country:     strings.TrimSpace(payload.Country),
+		City:        strings.TrimSpace(payload.City),
+		ISP:         strings.TrimSpace(payload.ISP),
+		GeminiSafe:  exitGeminiSafety(cc),
+	}, nil
+}
+
+func queryIPWhoIs(ctx context.Context, client *http.Client, nodeName string, start time.Time) (*ExitIPInfo, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://ipwho.is/", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "smartpac-exitcheck/1.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("ipwho.is returned HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Success     bool   `json:"success"`
+		IP          string `json:"ip"`
+		Country     string `json:"country"`
+		CountryCode string `json:"country_code"`
+		City        string `json:"city"`
+		Connection  struct {
+			ISP string `json:"isp"`
+		} `json:"connection"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&payload); err != nil {
+		return nil, err
+	}
+	if !payload.Success {
+		return nil, fmt.Errorf("ipwho.is success=false")
+	}
+	parsed := net.ParseIP(strings.TrimSpace(payload.IP))
+	if parsed == nil {
+		return nil, fmt.Errorf("ipwho.is invalid IP %q", payload.IP)
+	}
+	ms := time.Since(start).Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	cc := strings.ToUpper(strings.TrimSpace(payload.CountryCode))
+	return &ExitIPInfo{
+		IP:          parsed.String(),
+		Node:        nodeName,
+		LatencyMs:   ms,
+		CountryCode: cc,
+		Country:     strings.TrimSpace(payload.Country),
+		City:        strings.TrimSpace(payload.City),
+		ISP:         strings.TrimSpace(payload.Connection.ISP),
+		GeminiSafe:  exitGeminiSafety(cc),
+	}, nil
+}
+
+func exitGeminiSafety(countryCode string) string {
+	cc := strings.ToUpper(strings.TrimSpace(countryCode))
+	if cc == "" {
+		return "unknown"
+	}
+	switch cc {
+	case "HK", "MO", "CN", "RU", "BY", "IR", "KP", "SY", "CU":
+		return "restricted"
+	default:
+		return "safe"
+	}
 }
 
 // TestLatency dials a target address (e.g. "www.gstatic.com:80") via the named node.

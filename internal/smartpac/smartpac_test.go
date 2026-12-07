@@ -676,3 +676,95 @@ func TestStoreLRUPruning(t *testing.T) {
 		t.Fatalf("newest unlocked entry should be retained")
 	}
 }
+
+func TestSettingsAndMultiAddAPI(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := config.Default()
+	cfg.PACFile = filepath.Join(dir, "1180.pac.txt")
+	cfg.DataFile = filepath.Join(dir, ".smart-pac-data.json")
+
+	mgr, err := outbound.NewManager(nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	cfMgr := cfip.NewManager(cfip.Options{
+		Enabled:   true,
+		CacheFile: filepath.Join(dir, ".cf-optimal-ips.json"),
+	})
+
+	onChangeDone := make(chan struct{}, 4)
+	svc := NewService(cfg, mgr)
+	svc.SetCFIPManager(cfMgr)
+	svc.SetConfigPath(cfgPath)
+	mgr.SetOnChange(func(activeName string, allURIs []string) {
+		svc.SyncOutboundsConfig(activeName, allURIs)
+		onChangeDone <- struct{}{}
+	})
+	defer svc.Close()
+
+	// Multi-line outbound add
+	req := httptest.NewRequest(http.MethodPost, "/api/outbounds/add", strings.NewReader(`{"uri":"direct://local#N1\ndirect://local#N2"}`))
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/outbounds/add status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := len(mgr.List()); got != 2 {
+		t.Fatalf("outbound count = %d, want 2", got)
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-onChangeDone:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for SyncOutboundsConfig #%d", i+1)
+		}
+	}
+
+	// Update settings via POST /api/settings
+	body := `{
+		"proxyListen": "127.0.0.1:1180",
+		"pacListen": "127.0.0.1:1181",
+		"httpsListen": "",
+		"directTimeoutMs": 2500,
+		"proxyTimeoutMs": 3500,
+		"directSlowThresholdMs": 700,
+		"cfEnabled": true,
+		"cfSampleCount": 120,
+		"cfTopCount": 12,
+		"cfRefreshIntervalMinutes": 30,
+		"cfTestHost": "cf.test.example",
+		"cfCustomCIDRs": ["104.18.0.0/20"]
+	}`
+	req = httptest.NewRequest(http.MethodPost, "/api/settings", strings.NewReader(body))
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/settings status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	// Verify persisted config.json on disk
+	if _, err := os.Stat(cfgPath); err != nil {
+		t.Fatalf("expected config.json to be written at %s: %v", cfgPath, err)
+	}
+	reloaded, _, err := config.LoadOrDefault(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.DirectTimeoutMs != 2500 || reloaded.CFOptimize.SampleCount != 120 || reloaded.CFOptimize.TestHost != "cf.test.example" {
+		t.Fatalf("persisted config mismatch: %+v", reloaded)
+	}
+	if snap := cfMgr.Snapshot(); snap.TestHost != "cf.test.example" {
+		t.Fatalf("cfMgr TestHost = %q, want cf.test.example", snap.TestHost)
+	}
+
+	// Verify GET /api/settings
+	req = httptest.NewRequest(http.MethodGet, "/api/settings", nil)
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/settings status = %d", rec.Code)
+	}
+}

@@ -2,8 +2,10 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -96,6 +98,97 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// LoadOrDefault reads configuration from path if it exists, otherwise returns defaults.
+// The boolean return value indicates whether an existing file was loaded from disk.
+func LoadOrDefault(path string) (*Config, bool, error) {
+	cfg := Default()
+	loaded := false
+	if path != "" {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			if uerr := json.Unmarshal(raw, cfg); uerr != nil {
+				return nil, false, uerr
+			}
+			loaded = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, false, err
+		}
+	}
+	cfg.normalizeDefaults()
+	cfg.applyEnv()
+	return cfg, loaded, nil
+}
+
+// ResolveDefaultConfigPath chooses the config file path and working directory for startup.
+// When no explicit -c flag is provided, it supports zero-config startup by selecting an existing
+// config.json or a writable default location next to the executable (or in UserConfigDir).
+func ResolveDefaultConfigPath(explicitPath string) (cfgPath string, workDir string, explicit bool) {
+	if strings.TrimSpace(explicitPath) != "" {
+		return explicitPath, "", true
+	}
+
+	if _, err := os.Stat("config.json"); err == nil {
+		return "config.json", "", false
+	}
+
+	var exeDir string
+	if exePath, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exePath)
+		if !isGoRunTempDir(dir) {
+			exeDir = dir
+		}
+	}
+
+	if exeDir != "" {
+		candidate := filepath.Join(exeDir, "config.json")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate, exeDir, false
+		}
+	}
+
+	var userAppDir string
+	if udir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(udir) != "" {
+		userAppDir = filepath.Join(udir, "smartpac")
+		candidate := filepath.Join(userAppDir, "config.json")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate, userAppDir, false
+		}
+	}
+
+	if exeDir != "" && isDirWritable(exeDir) {
+		return filepath.Join(exeDir, "config.json"), exeDir, false
+	}
+	if userAppDir != "" {
+		return filepath.Join(userAppDir, "config.json"), userAppDir, false
+	}
+	return "config.json", "", false
+}
+
+func isGoRunTempDir(dir string) bool {
+	tmp := filepath.Clean(os.TempDir())
+	clean := filepath.Clean(dir)
+	if tmp == "" || tmp == "." {
+		return false
+	}
+	rel, err := filepath.Rel(tmp, clean)
+	if err != nil {
+		return false
+	}
+	inTmp := rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
+	return inTmp && strings.Contains(strings.ToLower(clean), "go-build")
+}
+
+func isDirWritable(dir string) bool {
+	f, err := os.CreateTemp(dir, ".smartpac-write-test-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
 // Save writes the configuration to path atomically.
 func (c *Config) Save(path string) error {
 	if path == "" {
@@ -106,11 +199,43 @@ func (c *Config) Save(path string) error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+	tmpFile, err := os.CreateTemp(dir, ".smartpac-cfg-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, 0600)
+	if err := os.Rename(tmp, path); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			_ = os.Remove(path)
+			if rerr := os.Rename(tmp, path); rerr == nil {
+				cleanupTmp = false
+				return nil
+			}
+		}
+		return err
+	}
+	cleanupTmp = false
+	return nil
 }
 
 func (c *Config) normalizeDefaults() {
@@ -164,16 +289,16 @@ func (c *Config) normalizeDefaults() {
 		c.CFOptimize = &CFOptimizeConfig{}
 	}
 	if c.CFOptimize.SampleCount <= 0 {
-		c.CFOptimize.SampleCount = 160
+		c.CFOptimize.SampleCount = 208
 	}
 	if c.CFOptimize.Concurrency <= 0 {
-		c.CFOptimize.Concurrency = 40
+		c.CFOptimize.Concurrency = 48
 	}
 	if c.CFOptimize.TimeoutMs <= 0 {
 		c.CFOptimize.TimeoutMs = 1800
 	}
 	if c.CFOptimize.TopCount <= 0 {
-		c.CFOptimize.TopCount = 10
+		c.CFOptimize.TopCount = 15
 	}
 	if c.CFOptimize.RefreshIntervalMinutes <= 0 {
 		c.CFOptimize.RefreshIntervalMinutes = 60

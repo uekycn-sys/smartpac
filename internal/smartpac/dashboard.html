@@ -3,160 +3,794 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Smart PAC 代理与自学习分流控制台</title>
+<title>SmartPAC 控制台</title>
 <style>
   :root {
-    --bg: #0f172a; --card: #1e293b; --border: #334155;
-    --text: #e2e8f0; --muted: #94a3b8;
-    --green: #22c55e; --blue: #3b82f6; --amber: #f59e0b; --red: #ef4444;
+    --bg: #0b1120;
+    --bg-elev: #111827;
+    --card: #162033;
+    --card-hover: #1b273d;
+    --border: #25334d;
+    --border-strong: #36496b;
+    --text: #e2e8f0;
+    --text-bright: #f8fafc;
+    --muted: #94a3b8;
+    --green: #22c55e;
+    --green-bg: rgba(34, 197, 94, 0.14);
+    --blue: #3b82f6;
+    --blue-bg: rgba(59, 130, 246, 0.16);
+    --teal: #14b8a6;
+    --teal-bg: rgba(20, 184, 166, 0.15);
+    --amber: #f59e0b;
+    --amber-bg: rgba(245, 158, 11, 0.15);
+    --red: #ef4444;
+    --red-bg: rgba(239, 68, 68, 0.16);
+    --slate-bg: rgba(148, 163, 184, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
-    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; line-height: 1.5;
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
   }
-  .wrap { max-width: 1160px; margin: 0 auto; }
-  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; }
-  h1 { margin: 0; font-size: 20px; font-weight: 600; }
-  h2 { margin: 0 0 10px 0; font-size: 15px; font-weight: 600; color: var(--text); }
-  .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
-  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
-  .btn {
-    border: 1px solid var(--border); background: var(--card); color: var(--text);
-    padding: 7px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; text-decoration: none;
-  }
-  .btn:hover { border-color: #64748b; }
-  .btn-primary { background: #2563eb; border-color: #2563eb; color: #fff; }
-  .btn-danger { border-color: rgba(239,68,68,.5); color: #fca5a5; }
-  .btn-sm { padding: 4px 8px; font-size: 12px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 20px; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
-  .label { color: var(--muted); font-size: 12px; }
-  .val { font-size: 28px; font-weight: 700; margin-top: 4px; }
-  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 20px; }
-  .panel-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
-  .panel-head h2 { margin: 0; }
-  .cf-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 13px; }
-  .cf-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; margin-top: 8px; }
-  .cf-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: #0f172a; font-size: 12px; }
-  .cf-item.active { border-color: var(--green); }
-  .node-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-top: 1px solid var(--border); }
-  .node-row:first-of-type { border-top: none; }
-  .node-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .add-bar { display: flex; gap: 8px; margin-top: 12px; }
-  input[type="text"], input[type="search"] {
-    flex: 1; min-width: 220px; padding: 8px 12px; border-radius: 6px;
-    border: 1px solid var(--border); background: #0f172a; color: var(--text); font-size: 13px;
-  }
-  .toolbar { display: flex; gap: 10px; margin-bottom: 12px; align-items: center; }
-  .table-wrap { background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
-  th { color: var(--muted); font-weight: 600; font-size: 12px; }
-  tr:last-child td { border-bottom: none; }
-  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
-  .b-direct { background: rgba(34,197,94,.16); color: var(--green); }
-  .b-proxy { background: rgba(59,130,246,.16); color: var(--blue); }
-  .b-probing { background: rgba(245,158,11,.16); color: var(--amber); }
-  .b-lock { background: rgba(239,68,68,.16); color: var(--red); margin-left: 4px; }
-  .b-proto { background: rgba(148,163,184,.16); color: #cbd5e1; text-transform: uppercase; }
-  .row-actions { display: flex; gap: 6px; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
   .muted { color: var(--muted); }
-  #toast { position: fixed; right: 20px; bottom: 20px; background: #020617; border: 1px solid var(--border); padding: 10px 14px; border-radius: 8px; font-size: 13px; display: none; z-index: 50; }
+  .hidden { display: none !important; }
+
+  /* Sticky Top Header */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: rgba(11, 17, 32, 0.88);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1220px;
+    margin: 0 auto;
+    padding: 12px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-logo {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: linear-gradient(135deg, #2563eb, #0ea5e9);
+    display: grid;
+    place-items: center;
+    color: #fff;
+    font-weight: 700;
+    font-size: 15px;
+    flex-shrink: 0;
+  }
+  .brand-title { font-size: 16px; font-weight: 700; color: var(--text-bright); line-height: 1.2; }
+  .brand-sub { font-size: 12px; color: var(--muted); }
+
+  .top-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  /* Exit IP Pill */
+  .exit-pill {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    max-width: 100%;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex-shrink: 0;
+  }
+  .dot.ok { background: var(--green); box-shadow: 0 0 0 3px rgba(34,197,94,.2); }
+  .dot.warn { background: var(--amber); box-shadow: 0 0 0 3px rgba(245,158,11,.2); }
+  .dot.err { background: var(--red); box-shadow: 0 0 0 3px rgba(239,68,68,.2); }
+
+  /* Quick Switch */
+  .quick-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+    transition: border-color .15s;
+  }
+  .quick-switch:hover { border-color: var(--border-strong); }
+  .switch {
+    position: relative;
+    display: inline-block;
+    width: 34px;
+    height: 19px;
+    flex-shrink: 0;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+  .slider {
+    position: absolute;
+    inset: 0;
+    background: #334155;
+    border-radius: 999px;
+    transition: .18s;
+    cursor: pointer;
+  }
+  .slider::before {
+    content: "";
+    position: absolute;
+    height: 13px;
+    width: 13px;
+    left: 3px;
+    top: 3px;
+    background: #fff;
+    border-radius: 50%;
+    transition: .18s;
+  }
+  .switch input:checked + .slider { background: #2563eb; }
+  .switch input:checked + .slider::before { transform: translateX(15px); }
+  .switch input:disabled + .slider { opacity: 0.45; cursor: not-allowed; }
+
+  /* Main Container & Tabs */
+  .wrap { max-width: 1220px; margin: 0 auto; padding: 18px 20px 44px; }
+  .nav-tabs {
+    display: flex;
+    gap: 6px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 18px;
+    overflow-x: auto;
+  }
+  .tab-btn {
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    padding: 10px 14px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: color .15s, border-color .15s;
+  }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active { color: var(--text-bright); border-bottom-color: var(--blue); }
+
+  /* Cards & Panels */
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 18px;
+  }
+  .panel-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .panel-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-bright);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .panel-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+  /* Onboarding Banner */
+  .onboarding {
+    background: linear-gradient(135deg, rgba(37, 99, 235, 0.14), rgba(14, 165, 233, 0.08));
+    border: 1px solid rgba(59, 130, 246, 0.4);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 18px;
+  }
+  .onboarding h3 { margin: 0 0 8px; font-size: 15px; color: var(--text-bright); }
+  .steps-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+  }
+  .step-box {
+    background: rgba(11, 17, 32, 0.65);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12.5px;
+  }
+  .step-num {
+    display: inline-grid;
+    place-items: center;
+    width: 19px;
+    height: 19px;
+    border-radius: 50%;
+    background: var(--blue);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    margin-right: 6px;
+  }
+
+  /* Buttons & Inputs */
+  .btn {
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elev);
+    color: var(--text);
+    padding: 7px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background .15s, border-color .15s, opacity .15s;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { background: var(--card-hover); border-color: #4c6693; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  .btn-primary:hover:not(:disabled) { background: #1d4ed8; border-color: #1d4ed8; }
+  .btn-danger { border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+  .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.14); border-color: var(--red); }
+  .btn-sm { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
+  .btn-xs { padding: 2px 8px; font-size: 11.5px; border-radius: 6px; }
+
+  input[type="text"], input[type="number"], input[type="password"], input[type="search"], textarea {
+    width: 100%;
+    padding: 8px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color .15s;
+  }
+  input:focus, textarea:focus { border-color: var(--blue); }
+  textarea { resize: vertical; min-height: 70px; font-family: var(--mono); font-size: 12px; }
+
+  /* Badges & Chips */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+  .b-green { background: var(--green-bg); color: var(--green); }
+  .b-blue { background: var(--blue-bg); color: #60a5fa; }
+  .b-teal { background: var(--teal-bg); color: #2dd4bf; }
+  .b-amber { background: var(--amber-bg); color: #fbbf24; }
+  .b-red { background: var(--red-bg); color: #f87171; }
+  .b-slate { background: var(--slate-bg); color: #cbd5e1; }
+  .cc-chip {
+    display: inline-block;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(148, 163, 184, 0.16);
+    border: 1px solid var(--border-strong);
+    color: var(--text-bright);
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+  }
+
+  /* Nodes */
+  .node-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 11px 12px;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    background: var(--bg-elev);
+    margin-bottom: 8px;
+  }
+  .node-row.active {
+    border-color: rgba(34, 197, 94, 0.55);
+    background: rgba(34, 197, 94, 0.05);
+  }
+  .node-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .add-box {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 12px;
+    align-items: flex-start;
+  }
+  .add-box textarea { flex: 1; min-width: 260px; min-height: 40px; height: 42px; }
+
+  /* CF IP Summary & Filter Bar */
+  .cf-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    margin-bottom: 12px;
+    font-size: 13px;
+  }
+  .cf-banner-left { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .toolbar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .pill-group { display: inline-flex; gap: 4px; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
+  .pill-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    padding: 5px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .pill-btn.active { background: var(--card); color: var(--text-bright); }
+
+  /* Tables */
+  .table-wrap {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow-x: auto;
+    background: var(--bg-elev);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td {
+    text-align: left;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  th {
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 12px;
+    background: rgba(15, 23, 42, 0.55);
+  }
+  tbody tr:hover { background: rgba(255, 255, 255, 0.025); }
+  tbody tr.is-active { background: rgba(34, 197, 94, 0.07); }
+  tbody tr:last-child td { border-bottom: none; }
+
+  /* Stats & Settings Grid */
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .stat-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 15px;
+  }
+  .stat-label { color: var(--muted); font-size: 12px; }
+  .stat-val { font-size: 26px; font-weight: 700; color: var(--text-bright); margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  .settings-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 14px;
+  }
+  .field label {
+    display: block;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 5px;
+    font-weight: 500;
+  }
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .setting-row:last-child { border-bottom: none; padding-bottom: 0; }
+  .setting-row:first-child { padding-top: 0; }
+
+  #toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    background: #020617;
+    border: 1px solid var(--border-strong);
+    color: var(--text-bright);
+    padding: 10px 14px;
+    border-radius: 10px;
+    font-size: 13px;
+    box-shadow: 0 10px 25px rgba(0,0,0,0.45);
+    display: none;
+    z-index: 60;
+    max-width: 420px;
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <div>
-      <h1>Smart PAC 代理客户端与自学习分流控制台</h1>
-      <div class="sub" id="meta">加载中...</div>
-    </div>
-    <div class="actions">
-      <a class="btn" href="/1180.pac.txt" target="_blank">查看 1180.pac.txt</a>
-      <button class="btn" onclick="recheckSlowDomains()">复检慢速直连</button>
-      <button class="btn btn-primary" onclick="rebuildPac()">一键重新编译 PAC</button>
-    </div>
-  </header>
-
-  <div class="panel">
-    <div class="panel-head">
-      <h2>出站代理节点 (Outbound Nodes)</h2>
-      <div class="node-meta">
-        <span class="muted">当前出口 IP:</span>
-        <span id="exitIpBadge" class="badge b-proto">检测中...</span>
-        <button class="btn btn-sm" onclick="refreshExitIP(true)">刷新出口 IP</button>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-logo">SP</div>
+      <div>
+        <div class="brand-title">SmartPAC</div>
+        <div class="brand-sub mono" id="meta">加载中...</div>
       </div>
     </div>
-    <div id="nodesList" class="muted">加载中...</div>
-    <div class="add-bar">
-      <input id="newUri" type="text" placeholder="添加节点链接 (支持 vless://... 或 hysteria2://...)">
-      <button class="btn btn-primary" onclick="addNode()">添加节点</button>
+    <div class="top-controls">
+      <div class="exit-pill" id="exitIpPill">
+        <span class="dot" id="exitIpDot"></span>
+        <span id="exitIpText">出口 IP: 检测中...</span>
+        <button class="btn btn-xs" id="refreshExitBtn" title="刷新出口 IP">刷新</button>
+      </div>
+      <label class="quick-switch" title="开机静默启动（不弹出浏览器窗口）">
+        <span class="switch">
+          <input type="checkbox" id="toggleAutostartHeader">
+          <span class="slider"></span>
+        </span>
+        <span>开机静默启动</span>
+      </label>
+      <label class="quick-switch" id="sysProxyHeaderWrap" title="自动配置 Windows 系统 PAC 代理">
+        <span class="switch">
+          <input type="checkbox" id="toggleSysProxyHeader">
+          <span class="slider"></span>
+        </span>
+        <span>系统 PAC 代理</span>
+      </label>
+      <button class="btn btn-sm hidden" id="copyPacHeaderBtn">复制 PAC 地址</button>
     </div>
   </div>
+</header>
 
-  <div class="panel" id="cfPanel">
-    <div class="panel-head">
-      <h2>Cloudflare 优选 IP (自动接入 CF 域名节点)</h2>
-      <div class="row-actions">
-        <button class="btn btn-sm btn-primary" id="cfScanBtn" onclick="scanCFIP()">立即优选测速</button>
-        <button class="btn btn-sm" onclick="selectCFIP('')">恢复自动优选</button>
+<main class="wrap">
+  <nav class="nav-tabs" role="tablist">
+    <button class="tab-btn active" data-tab="proxy">代理与优选 IP</button>
+    <button class="tab-btn" data-tab="rules">智能分流规则</button>
+    <button class="tab-btn" data-tab="settings">系统与配置</button>
+  </nav>
+
+  <!-- TAB 1: Proxy & CF IP -->
+  <section id="tab-proxy">
+    <div class="onboarding hidden" id="onboardingCard">
+      <h3>欢迎使用 SmartPAC — 三步完成极简配置（无需手动编辑配置文件）</h3>
+      <div class="steps-grid">
+        <div class="step-box"><span class="step-num">1</span><strong>添加代理节点：</strong>在下方粘贴您的 <code>vless://</code> 或 <code>hysteria2://</code> 节点链接。</div>
+        <div class="step-box"><span class="step-num">2</span><strong>开启系统代理：</strong>打开右上角「系统 PAC 代理」开关，浏览器即自动接入智能分流。</div>
+        <div class="step-box"><span class="step-num">3</span><strong>按地区选优选 IP：</strong>若使用 Gemini 等风控严格服务，优先选择德国 / 日本 / 美国且非 104 热门网段的优选 IP。</div>
       </div>
     </div>
-    <div id="cfSummary" class="cf-summary muted">加载中...</div>
-    <div id="cfCandidates" class="cf-list"></div>
-  </div>
 
-  <div class="grid">
-    <div class="card"><div class="label">已学习直连主机数</div><div class="val" id="sDirect">-</div></div>
-    <div class="card"><div class="label">已学习代理主机数</div><div class="val" id="sProxy">-</div></div>
-    <div class="card"><div class="label">待探测队列长度</div><div class="val" id="sQueue">-</div></div>
-    <div class="card"><div class="label">今日智能路由请求数</div><div class="val" id="sToday">-</div></div>
-  </div>
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">出站代理节点</h2>
+          <div class="panel-sub">支持 VLESS (WS+TLS+CF优选) 与 Hysteria2，切换节点会自动清理旧连接</div>
+        </div>
+      </div>
+      <div id="nodesList" class="muted">加载中...</div>
+      <div class="add-box">
+        <textarea id="newUri" placeholder="粘贴节点链接（支持多行批量导入，如 vless://... 或 hysteria2://...）"></textarea>
+        <button class="btn btn-primary" id="addNodeBtn">添加节点</button>
+      </div>
+    </div>
 
-  <div class="toolbar">
-    <input id="search" type="search" placeholder="搜索主机名或状态 (DIRECT / PROXY / PROBING)..." oninput="renderTable()">
-    <span class="muted" id="rowCount"></span>
-  </div>
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">Cloudflare 优选 IP 列表</h2>
+          <div class="panel-sub">全网段分散采样 + 归属地标注，帮助避开拥挤 104 段及受限地区（如香港）以降低 Gemini 风控概率</div>
+        </div>
+        <div class="row-actions">
+          <button class="btn btn-sm btn-primary" id="cfScanBtn">立即优选测速</button>
+          <button class="btn btn-sm" id="cfAutoBtn">恢复自动优选</button>
+        </div>
+      </div>
 
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>主机名 (Host)</th>
-          <th>当前状态</th>
-          <th>直连耗时</th>
-          <th>代理耗时</th>
-          <th>上次复检时间</th>
-          <th>操作</th>
-        </tr>
-      </thead>
-      <tbody id="tbody"></tbody>
-    </table>
-  </div>
-</div>
+      <div id="cfBanner" class="cf-banner">
+        <div class="cf-banner-left muted">加载中...</div>
+      </div>
+
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <div class="pill-group" id="cfFilterPills">
+            <button class="pill-btn active" data-cf-filter="all">全部</button>
+            <button class="pill-btn" data-cf-filter="safe">仅 Gemini 安全地区</button>
+            <button class="pill-btn" data-cf-filter="non104">非 104 冷门段</button>
+          </div>
+          <input id="cfSearch" type="search" placeholder="筛选 IP / 国家城市 / PoP / 网段..." style="width:230px">
+        </div>
+        <div class="toolbar-group">
+          <input id="manualCfIp" type="text" placeholder="手动输入 IPv4 (如 172.66.x.x)" style="width:205px">
+          <button class="btn btn-sm" id="manualCfBtn">指定 IP</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>IP 地址</th>
+              <th>归属地 / 节点 (PoP)</th>
+              <th>网段 / 热度</th>
+              <th>Gemini 风险</th>
+              <th>延迟</th>
+              <th>丢包</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="cfTableBody">
+            <tr><td colspan="7" class="muted">加载中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: Smart PAC Rules -->
+  <section id="tab-rules" class="hidden">
+    <div class="stats-grid">
+      <div class="stat-card"><div class="stat-label">已学习直连主机</div><div class="stat-val" id="sDirect">-</div></div>
+      <div class="stat-card"><div class="stat-label">已学习代理主机</div><div class="stat-val" id="sProxy">-</div></div>
+      <div class="stat-card"><div class="stat-label">待探测队列</div><div class="stat-val" id="sQueue">-</div></div>
+      <div class="stat-card"><div class="stat-label">今日智能路由请求</div><div class="stat-val" id="sToday">-</div></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">已学习主机路由表</h2>
+          <div class="panel-sub" id="pacUpdatedSub">PAC 状态加载中...</div>
+        </div>
+        <div class="row-actions">
+          <a class="btn btn-sm" href="/1180.pac.txt" target="_blank">查看 1180.pac.txt</a>
+          <button class="btn btn-sm" id="recheckSlowBtn">复检慢速直连</button>
+          <button class="btn btn-sm btn-primary" id="rebuildPacBtn">重新编译 PAC</button>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <div class="pill-group" id="domainFilterPills">
+            <button class="pill-btn active" data-domain-filter="all">全部</button>
+            <button class="pill-btn" data-domain-filter="DIRECT">DIRECT</button>
+            <button class="pill-btn" data-domain-filter="PROXY">PROXY</button>
+            <button class="pill-btn" data-domain-filter="PROBING">PROBING</button>
+            <button class="pill-btn" data-domain-filter="LOCKED">已锁定</button>
+          </div>
+          <input id="domainSearch" type="search" placeholder="搜索主机名或状态..." style="width:240px">
+        </div>
+        <span class="muted" id="rowCount"></span>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>主机名 (Host)</th>
+              <th>当前状态</th>
+              <th>直连耗时</th>
+              <th>代理耗时</th>
+              <th>上次复检时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="domainTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: System & Config -->
+  <section id="tab-settings" class="hidden">
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">启动与系统代理</h2>
+          <div class="panel-sub">无需手动修改注册表或系统文件，开关状态实时生效</div>
+        </div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <strong>开机静默启动</strong>
+          <div class="panel-sub" id="autostartDetail">开机后在后台静默运行，不自动弹出控制台网页</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="toggleAutostartSettings">
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="setting-row">
+        <div>
+          <strong>系统 PAC 代理</strong>
+          <div class="panel-sub" id="sysProxyDetail">将系统自动配置脚本指向本机 PAC 服务</div>
+        </div>
+        <div class="row-actions">
+          <button class="btn btn-sm" id="copyPacSettingsBtn">复制 PAC URL</button>
+          <label class="switch" id="sysProxySettingsSwitchWrap">
+            <input type="checkbox" id="toggleSysProxySettings">
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <strong>配置文件自动保存位置</strong>
+          <div class="panel-sub mono" id="configPathDisplay">-</div>
+        </div>
+        <span class="badge b-blue">免配置文件模式已启用</span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">Cloudflare 优选 IP 参数</h2>
+          <div class="panel-sub">修改后立即写入配置并实时生效，无需重启</div>
+        </div>
+      </div>
+      <div class="settings-grid">
+        <div class="field">
+          <label>启用 Cloudflare 优选 IP</label>
+          <label style="display:flex;align-items:center;gap:8px;color:var(--text);cursor:pointer;padding:6px 0">
+            <input type="checkbox" id="cfgCfEnabled" style="width:auto"> 开启自动优选与故障切换
+          </label>
+        </div>
+        <div class="field">
+          <label for="cfgCfTestHost">测速域名 / SNI (留空自动从 VLESS 节点提取)</label>
+          <input type="text" id="cfgCfTestHost" placeholder="例如 cf.example.com">
+        </div>
+        <div class="field">
+          <label for="cfgCfSampleCount">每次扫描采样 IP 数</label>
+          <input type="number" id="cfgCfSampleCount" min="20" max="1000">
+        </div>
+        <div class="field">
+          <label for="cfgCfTopCount">保留候选 IP 数量</label>
+          <input type="number" id="cfgCfTopCount" min="3" max="50">
+        </div>
+        <div class="field">
+          <label for="cfgCfRefreshMinutes">自动重新测速间隔 (分钟)</label>
+          <input type="number" id="cfgCfRefreshMinutes" min="5" max="1440">
+        </div>
+      </div>
+      <div class="field" style="margin-top:12px">
+        <label for="cfgCfCustomCIDRs">自定义补充 CIDR 网段 (每行一个，可选，例如 104.18.0.0/20)</label>
+        <textarea id="cfgCfCustomCIDRs" placeholder="162.158.0.0/16&#10;172.64.0.0/13"></textarea>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">监听端口与分流阈值</h2>
+          <div class="panel-sub">监听地址或认证信息修改后将在下次重启生效</div>
+        </div>
+        <div class="row-actions">
+          <button class="btn btn-sm" id="resetSettingsBtn">恢复已保存值</button>
+          <button class="btn btn-primary" id="saveSettingsBtn">保存全部配置</button>
+        </div>
+      </div>
+      <div class="settings-grid">
+        <div class="field">
+          <label for="cfgProxyListen">本地混合代理端口 (SOCKS5 / HTTP / CONNECT)</label>
+          <input type="text" id="cfgProxyListen" placeholder="127.0.0.1:1180">
+        </div>
+        <div class="field">
+          <label for="cfgPacListen">PAC 与控制台端口</label>
+          <input type="text" id="cfgPacListen" placeholder="127.0.0.1:1181">
+        </div>
+        <div class="field">
+          <label for="cfgHttpsListen">HTTPS TLS 代理端口 (留空关闭)</label>
+          <input type="text" id="cfgHttpsListen" placeholder="例如 127.0.0.1:1182">
+        </div>
+        <div class="field">
+          <label for="cfgAuthUsername">本地代理用户名 (可选)</label>
+          <input type="text" id="cfgAuthUsername" placeholder="留空表示免认证">
+        </div>
+        <div class="field">
+          <label for="cfgAuthPassword">本地代理密码 (可选)</label>
+          <input type="password" id="cfgAuthPassword" placeholder="留空表示免认证">
+        </div>
+        <div class="field">
+          <label for="cfgDirectTimeoutMs">直连探测超时 (ms)</label>
+          <input type="number" id="cfgDirectTimeoutMs" min="500" max="20000">
+        </div>
+        <div class="field">
+          <label for="cfgProxyTimeoutMs">代理探测超时 (ms)</label>
+          <input type="number" id="cfgProxyTimeoutMs" min="500" max="20000">
+        </div>
+        <div class="field">
+          <label for="cfgDirectSlowMs">直连慢速判定阈值 (ms)</label>
+          <input type="number" id="cfgDirectSlowMs" min="100" max="10000">
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
 <div id="toast"></div>
+
 <script>
 let currentState = null;
 let refreshTimer = null;
 let exitIpChecking = false;
+let cfFilter = 'all';
+let domainFilter = 'all';
+let settingsDirty = false;
+let settingsLoadedOnce = false;
 
 function showToast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.style.display = 'block';
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => { el.style.display = 'none'; }, 3200);
+  showToast._t = setTimeout(() => { el.style.display = 'none'; }, 3400);
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
 }
 
 function fmtMs(v) { return typeof v === 'number' ? v + ' ms' : '-'; }
+
 function fmtTime(v) {
   if (!v) return '-';
   const d = new Date(v);
   return isNaN(d.getTime()) ? '-' : d.toLocaleString();
-}
-function esc(s) {
-  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
 async function api(url, body) {
@@ -170,144 +804,169 @@ async function api(url, body) {
   return data;
 }
 
+function switchTab(tabName) {
+  document.querySelectorAll('.tab-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.tab === tabName);
+  });
+  ['proxy', 'rules', 'settings'].forEach(name => {
+    document.getElementById('tab-' + name).classList.toggle('hidden', name !== tabName);
+  });
+}
+
+function geminiBadgeHTML(safety) {
+  if (safety === 'safe') return '<span class="badge b-green">较低 (可用地区)</span>';
+  if (safety === 'restricted') return '<span class="badge b-red">高风险 (受限区)</span>';
+  return '<span class="badge b-slate">未知</span>';
+}
+
+function locationCellHTML(countryCode, location, colo) {
+  const cc = countryCode ? '<span class="cc-chip">' + esc(countryCode) + '</span> ' : '';
+  const loc = location ? esc(location) : (colo ? esc(colo) : '<span class="muted">未知位置</span>');
+  const pop = colo ? ' <span class="badge b-slate mono">' + esc(colo) + '</span>' : '';
+  return cc + loc + pop;
+}
+
 async function refreshExitIP(manual = false) {
   if (exitIpChecking) return;
   exitIpChecking = true;
-  const badge = document.getElementById('exitIpBadge');
-  badge.className = 'badge b-probing';
-  badge.textContent = '检测中...';
+  const dot = document.getElementById('exitIpDot');
+  const textEl = document.getElementById('exitIpText');
+  dot.className = 'dot warn';
+  textEl.textContent = '出口 IP: 检测中...';
   try {
     const res = await fetch('/api/outbound/exit-ip');
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '检测失败');
-    badge.className = 'badge b-direct';
-    badge.textContent = data.ip + ' (' + data.node + ', ' + data.latencyMs + ' ms)';
-    if (manual) showToast('当前出口 IP: ' + data.ip);
+
+    const cc = data.countryCode ? '[' + data.countryCode + '] ' : '';
+    const locParts = [data.country, data.city].filter((v, i, a) => v && a.indexOf(v) === i);
+    const loc = locParts.length ? ' · ' + locParts.join(' ') : '';
+    const isp = data.isp ? ' · ' + data.isp : '';
+    dot.className = data.geminiSafe === 'restricted' ? 'dot err' : 'dot ok';
+    textEl.innerHTML = '出口: <strong class="mono">' + esc(data.ip) + '</strong> ' +
+      esc(cc) + esc(loc) + esc(isp) + ' <span class="muted">(' + data.latencyMs + 'ms)</span>';
+    if (manual) showToast('当前出口 IP: ' + data.ip + (loc || ''));
   } catch (e) {
-    badge.className = 'badge b-lock';
-    badge.textContent = '检测失败: ' + e.message;
+    dot.className = 'dot err';
+    textEl.textContent = '出口 IP: ' + e.message;
   } finally {
     exitIpChecking = false;
   }
 }
 
-async function selectNode(name) {
+async function toggleAutostart(enabled) {
   try {
-    const r = await api('/api/outbounds/select', { name });
-    const closedMsg = r.closedConns > 0 ? '，已断开 ' + r.closedConns + ' 个旧连接' : '';
-    showToast('已切换当前节点为 ' + name + closedMsg);
-    await refresh();
-    refreshExitIP(false);
-  } catch (e) { showToast(e.message); }
+    const r = await api('/api/autostart', { enabled });
+    if (currentState) currentState.autostart = r.autostart;
+    renderSystemToggles();
+    showToast(r.autostart.enabled ? '已开启开机静默启动' : '已关闭开机静默启动');
+  } catch (e) {
+    showToast('设置开机启动失败: ' + e.message);
+    renderSystemToggles();
+  }
 }
 
-async function scanCFIP() {
+async function toggleSysProxy(enabled) {
   try {
-    await api('/api/cfip/scan', {});
-    showToast('已启动 Cloudflare 优选 IP 测速...');
-    await refresh();
-  } catch (e) { showToast(e.message); }
+    const r = await api('/api/sysproxy', { enabled });
+    if (currentState) currentState.sysproxy = r.sysproxy;
+    renderSystemToggles();
+    showToast(r.sysproxy.enabled ? '已开启系统 PAC 代理' : '已关闭系统 PAC 代理');
+  } catch (e) {
+    showToast('设置系统代理失败: ' + e.message);
+    renderSystemToggles();
+  }
 }
 
-async function selectCFIP(ip) {
+async function copyPacUrl() {
+  const url = (currentState && currentState.config && currentState.config.pacUrl) || '';
+  if (!url) return;
   try {
-    const r = await api('/api/cfip/select', { ip });
-    showToast(ip ? '已切换优选 IP 为 ' + ip : '已恢复自动优选 IP');
-    await refresh();
-    if (r.closedConns > 0) refreshExitIP(false);
-  } catch (e) { showToast(e.message); }
+    await navigator.clipboard.writeText(url);
+    showToast('已复制 PAC 地址: ' + url);
+  } catch {
+    showToast('PAC 地址: ' + url);
+  }
 }
 
-async function testNode(name) {
-  try {
-    showToast('正在测试 ' + name + ' 连通性...');
-    const r = await api('/api/outbounds/test', { name });
-    showToast(name + ' 测试成功: ' + r.latencyMs + ' ms');
-    await refresh();
-  } catch (e) { showToast('测试失败: ' + e.message); await refresh(); }
-}
+function renderSystemToggles() {
+  const as = currentState && currentState.autostart;
+  const sp = currentState && currentState.sysproxy;
+  const cfg = currentState && currentState.config;
 
-async function addNode() {
-  const el = document.getElementById('newUri');
-  const uri = el.value.trim();
-  if (!uri) return;
-  try {
-    const r = await api('/api/outbounds/add', { uri });
-    el.value = '';
-    showToast('已添加节点: ' + r.node.name);
-    await refresh();
-  } catch (e) { showToast(e.message); }
-}
+  const hAs = document.getElementById('toggleAutostartHeader');
+  const sAs = document.getElementById('toggleAutostartSettings');
+  const asSupported = !!(as && as.supported);
+  hAs.disabled = !asSupported;
+  sAs.disabled = !asSupported;
+  hAs.checked = !!(as && as.enabled);
+  sAs.checked = !!(as && as.enabled);
 
-async function removeNode(name) {
-  try {
-    await api('/api/outbounds/remove', { name });
-    showToast('已删除节点: ' + name);
-    await refresh();
-  } catch (e) { showToast(e.message); }
-}
+  const asDetail = document.getElementById('autostartDetail');
+  if (as && as.supported) {
+    asDetail.textContent = as.enabled
+      ? '已启用 (' + (as.detail || as.method) + ')'
+      : '未启用 — 开启后登录系统时将在后台静默运行，不弹窗';
+  } else {
+    asDetail.textContent = '当前平台不支持自动配置开机启动，可使用 -silent 参数手动添加到系统启动项';
+  }
 
-async function lockDomain(domain, route, locked = true) {
-  try {
-    await api('/api/lock', { domain, route, locked });
-    showToast(locked ? domain + ' 已锁定为 ' + route : domain + ' 已解除锁定');
-    await refresh();
-  } catch (e) { showToast(e.message); }
-}
+  const spSupported = !!(sp && sp.supported);
+  document.getElementById('sysProxyHeaderWrap').classList.toggle('hidden', !spSupported);
+  document.getElementById('copyPacHeaderBtn').classList.toggle('hidden', spSupported);
+  document.getElementById('sysProxySettingsSwitchWrap').classList.toggle('hidden', !spSupported);
 
-async function recheckDomain(domain) {
-  try {
-    await api('/api/recheck', { domain });
-    showToast(domain + ' 已加入复检队列');
-    await refresh();
-  } catch (e) { showToast(e.message); }
-}
+  const hSp = document.getElementById('toggleSysProxyHeader');
+  const sSp = document.getElementById('toggleSysProxySettings');
+  hSp.checked = !!(sp && sp.enabled);
+  sSp.checked = !!(sp && sp.enabled);
 
-async function recheckSlowDomains() {
-  try {
-    const r = await api('/api/recheck-slow', {});
-    showToast(r.queued > 0 ? '已将 ' + r.queued + ' 个慢速直连/待确认域名加入复检队列' : '暂无需要复检的慢速直连域名');
-    await refresh();
-  } catch (e) { showToast(e.message); }
-}
+  const spDetail = document.getElementById('sysProxyDetail');
+  const pacUrl = (cfg && cfg.pacUrl) || (sp && sp.pacUrl) || '';
+  if (spSupported) {
+    spDetail.textContent = (sp && sp.enabled)
+      ? '已生效 — AutoConfigURL = ' + pacUrl
+      : '未启用 — 开启后将自动把系统 PAC 设置为 ' + pacUrl;
+  } else {
+    spDetail.textContent = '非 Windows 平台请在系统网络设置中手动填写 PAC URL: ' + pacUrl;
+  }
 
-async function rebuildPac() {
-  try {
-    const r = await api('/api/rebuild', {});
-    showToast('PAC 编译完成 (' + r.pacBytes + ' bytes)');
-    await refresh();
-  } catch (e) { showToast(e.message); }
+  document.getElementById('configPathDisplay').textContent = (cfg && cfg.configPath) || '内存默认配置';
 }
 
 function renderNodes() {
-  const container = document.getElementById('nodesList');
   const nodes = (currentState && currentState.outbounds) || [];
+  document.getElementById('onboardingCard').classList.toggle('hidden', nodes.length > 0);
+
+  const container = document.getElementById('nodesList');
   if (nodes.length === 0) {
-    container.innerHTML = '<div class="muted">暂无出站节点，请在下方添加 vless:// 或 hysteria2:// 链接。</div>';
+    container.innerHTML = '<div class="muted">暂无出站节点，请在下方粘贴 <code>vless://</code> 或 <code>hysteria2://</code> 链接。</div>';
     return;
   }
   container.innerHTML = nodes.map(n => {
-    const activeBadge = n.active ? '<span class="badge b-direct">当前使用</span>' : '';
+    const activeBadge = n.active ? '<span class="badge b-green">当前使用</span>' : '';
     const lat = typeof n.lastLatencyMs === 'number'
-      ? '<span class="badge b-proxy">' + n.lastLatencyMs + ' ms</span>'
-      : (n.lastError ? '<span class="badge b-lock">' + esc(n.lastError) + '</span>' : '');
-    const switchBtn = n.active ? '' : '<button class="btn btn-sm btn-primary" onclick="selectNode(\'' + esc(n.name) + '\')">启用</button>';
+      ? '<span class="badge b-blue mono">' + n.lastLatencyMs + ' ms</span>'
+      : (n.lastError ? '<span class="badge b-red">' + esc(n.lastError) + '</span>' : '');
     const cfBadge = n.cfOptimized
       ? (n.dialAddress && n.dialAddress !== n.address
-        ? '<span class="badge b-proxy">CF优选 -> ' + esc(n.dialAddress) + '</span>'
-        : '<span class="badge b-probing">CF待优选</span>')
+        ? '<span class="badge b-teal mono">CF优选 -> ' + esc(n.dialAddress) + '</span>'
+        : '<span class="badge b-amber">CF待优选</span>')
       : '';
-    return '<div class="node-row">' +
+    const switchBtn = n.active
+      ? ''
+      : '<button class="btn btn-sm btn-primary" data-node-action="select" data-name="' + esc(n.name) + '">启用</button>';
+    return '<div class="node-row' + (n.active ? ' active' : '') + '">' +
       '<div class="node-meta">' +
         '<strong>' + esc(n.name) + '</strong>' +
-        '<span class="badge b-proto">' + esc(n.protocol) + '</span>' +
-        '<span class="muted">' + esc(n.address) + '</span>' +
+        '<span class="badge b-slate">' + esc(n.protocol).toUpperCase() + '</span>' +
+        '<span class="muted mono">' + esc(n.address) + '</span>' +
         cfBadge + activeBadge + lat +
       '</div>' +
       '<div class="row-actions">' +
         switchBtn +
-        '<button class="btn btn-sm" onclick="testNode(\'' + esc(n.name) + '\')">测速</button>' +
-        '<button class="btn btn-sm btn-danger" onclick="removeNode(\'' + esc(n.name) + '\')">删除</button>' +
+        '<button class="btn btn-sm" data-node-action="test" data-name="' + esc(n.name) + '">测速</button>' +
+        '<button class="btn btn-sm btn-danger" data-node-action="remove" data-name="' + esc(n.name) + '">删除</button>' +
       '</div>' +
     '</div>';
   }).join('');
@@ -315,116 +974,384 @@ function renderNodes() {
 
 function renderCFIP() {
   const cf = currentState && currentState.cfip;
-  const summaryEl = document.getElementById('cfSummary');
-  const listEl = document.getElementById('cfCandidates');
+  const banner = document.getElementById('cfBanner');
+  const tbody = document.getElementById('cfTableBody');
   const scanBtn = document.getElementById('cfScanBtn');
-  if (!cf || !cf.enabled) {
-    summaryEl.innerHTML = '<span class="badge b-proto">未启用</span>';
-    listEl.innerHTML = '';
-    if (scanBtn) scanBtn.disabled = true;
-    return;
-  }
-  if (scanBtn) {
-    scanBtn.disabled = !!cf.scanning;
-    scanBtn.textContent = cf.scanning ? '优选测速中...' : '立即优选测速';
-  }
-  const statusBadge = cf.scanning
-    ? '<span class="badge b-probing">正在优选测速</span>'
-    : (cf.currentIP ? '<span class="badge b-direct">已就绪</span>' : '<span class="badge b-lock">暂无可用 IP</span>');
-  const curText = cf.currentIP
-    ? '当前优选 IP: <strong>' + esc(cf.currentIP) + '</strong>' +
-      (cf.currentColo ? ' <span class="badge b-proto">' + esc(cf.currentColo) + '</span>' : '') +
-      (typeof cf.currentLatencyMs === 'number' ? ' <span class="badge b-proxy">' + cf.currentLatencyMs + ' ms</span>' : '') +
-      (cf.manualOverride ? ' <span class="badge b-probing">手动指定</span>' : '')
-    : '等待首次优选结果...';
-  const errText = cf.lastError ? ' <span class="badge b-lock">' + esc(cf.lastError) + '</span>' : '';
-  const timeText = cf.lastUpdated ? ' <span class="muted">· 更新: ' + fmtTime(cf.lastUpdated) + ' (采样 ' + (cf.testedCount || 0) + ' IP)</span>' : '';
-  summaryEl.innerHTML = statusBadge + '<span>' + curText + '</span>' + errText + timeText;
 
-  const cands = cf.candidates || [];
-  if (cands.length === 0) {
-    listEl.innerHTML = '';
+  if (!cf || !cf.enabled) {
+    banner.innerHTML = '<div class="cf-banner-left"><span class="badge b-slate">已禁用</span><span class="muted">可在「系统与配置」中开启 Cloudflare 优选 IP</span></div>';
+    tbody.innerHTML = '<tr><td colspan="7" class="muted">Cloudflare 优选 IP 功能未启用</td></tr>';
+    scanBtn.disabled = true;
     return;
   }
-  listEl.innerHTML = cands.map(c => {
+
+  scanBtn.disabled = !!cf.scanning;
+  scanBtn.textContent = cf.scanning ? '测速扫描中...' : '立即优选测速';
+
+  const statusBadge = cf.scanning
+    ? '<span class="badge b-amber">扫描测速中</span>'
+    : (cf.currentIP ? '<span class="badge b-green">已就绪</span>' : '<span class="badge b-red">暂无可用 IP</span>');
+
+  const curHtml = cf.currentIP
+    ? '当前优选: <strong class="mono">' + esc(cf.currentIP) + '</strong> ' +
+      locationCellHTML(cf.currentCountryCode, cf.currentLocation, cf.currentColo) + ' ' +
+      (typeof cf.currentLatencyMs === 'number' ? '<span class="badge b-blue mono">' + cf.currentLatencyMs + ' ms</span> ' : '') +
+      (cf.currentGeminiSafe === 'restricted' ? '<span class="badge b-red">Gemini受限区</span> ' : '') +
+      (cf.manualOverride ? '<span class="badge b-amber">手动指定</span>' : '<span class="badge b-teal">自动优选</span>')
+    : '<span class="muted">等待首次优选扫描...</span>';
+
+  const metaParts = [];
+  if (cf.testHost) metaParts.push('SNI: ' + cf.testHost);
+  if (cf.cidrCount) metaParts.push('覆盖 ' + cf.cidrCount + ' 个网段');
+  if (cf.testedCount) metaParts.push('采样 ' + cf.testedCount + ' IP');
+  if (cf.lastUpdated) metaParts.push('更新: ' + fmtTime(cf.lastUpdated));
+
+  banner.innerHTML =
+    '<div class="cf-banner-left">' + statusBadge + curHtml +
+      (cf.lastError ? ' <span class="badge b-red">' + esc(cf.lastError) + '</span>' : '') +
+    '</div>' +
+    '<div class="muted" style="font-size:12px">' + esc(metaParts.join(' · ')) + '</div>';
+
+  const q = document.getElementById('cfSearch').value.trim().toLowerCase();
+  const cands = (cf.candidates || []).filter(c => {
+    if (cfFilter === 'safe' && c.geminiSafe === 'restricted') return false;
+    if (cfFilter === 'non104' && (c.crowded || String(c.ip).startsWith('104.'))) return false;
+    if (!q) return true;
+    const hay = [c.ip, c.colo, c.countryCode, c.location, c.cidr].join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+
+  if (cands.length === 0) {
+    const emptyMsg = (cf.candidates && cf.candidates.length > 0)
+      ? '当前筛选条件下无匹配 IP，请切换筛选标签或清空搜索'
+      : (cf.scanning ? '正在全网段采样测速中，请稍候...' : '暂无优选候选 IP，点击右上角「立即优选测速」开始扫描');
+    tbody.innerHTML = '<tr><td colspan="7" class="muted">' + emptyMsg + '</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = cands.map(c => {
     const isCur = c.ip === cf.currentIP;
     const lossPct = Math.round((c.lossRate || 0) * 100);
-    return '<div class="cf-item' + (isCur ? ' active' : '') + '">' +
-      '<div>' +
-        '<strong>' + esc(c.ip) + '</strong> ' +
-        (c.colo ? '<span class="badge b-proto">' + esc(c.colo) + '</span> ' : '') +
-        '<span class="muted">' + c.latencyMs + ' ms · 丢包 ' + lossPct + '%</span>' +
-      '</div>' +
-      (isCur
-        ? '<span class="badge b-direct">使用中</span>'
-        : '<button class="btn btn-sm" onclick="selectCFIP(\'' + esc(c.ip) + '\')">切换</button>') +
-    '</div>';
+    const cidrBadge = c.crowded
+      ? '<span class="badge b-amber">104热门段</span>'
+      : '<span class="badge b-teal">冷门分散段</span>';
+    const lossBadge = lossPct === 0
+      ? '<span class="badge b-green mono">0%</span>'
+      : '<span class="badge b-amber mono">' + lossPct + '%</span>';
+    return '<tr class="' + (isCur ? 'is-active' : '') + '">' +
+      '<td class="mono"><strong>' + esc(c.ip) + '</strong></td>' +
+      '<td>' + locationCellHTML(c.countryCode, c.location, c.colo) + '</td>' +
+      '<td><span class="mono muted">' + esc(c.cidr || '-') + '</span> ' + cidrBadge + '</td>' +
+      '<td>' + geminiBadgeHTML(c.geminiSafe) + '</td>' +
+      '<td class="mono"><strong>' + c.latencyMs + ' ms</strong></td>' +
+      '<td>' + lossBadge + '</td>' +
+      '<td>' + (isCur
+        ? '<span class="badge b-green">使用中</span>'
+        : '<button class="btn btn-sm btn-primary" data-cf-select="' + esc(c.ip) + '">切换使用</button>') +
+      '</td>' +
+    '</tr>';
   }).join('');
 }
 
-function renderTable() {
+function renderRules() {
   if (!currentState) return;
-  const q = document.getElementById('search').value.trim().toLowerCase();
-  const rows = currentState.domains.filter(item => {
+  document.getElementById('sDirect').textContent = currentState.summary.directCount;
+  document.getElementById('sProxy').textContent = currentState.summary.proxyCount;
+  document.getElementById('sQueue').textContent = currentState.summary.queueLength;
+  document.getElementById('sToday').textContent = currentState.summary.todayRequests;
+  document.getElementById('pacUpdatedSub').textContent =
+    'PAC 文件: ' + (currentState.config.pacUrl || '-') + ' · 上次编译: ' + fmtTime(currentState.summary.pacUpdatedAt);
+
+  const q = document.getElementById('domainSearch').value.trim().toLowerCase();
+  const rows = (currentState.domains || []).filter(item => {
+    if (domainFilter === 'LOCKED' && !item.locked) return false;
+    if (domainFilter !== 'all' && domainFilter !== 'LOCKED' && item.status !== domainFilter) return false;
     if (!q) return true;
     return item.domain.includes(q) || item.status.toLowerCase().includes(q) || (item.probeHost || '').includes(q);
   });
+
   document.getElementById('rowCount').textContent = '显示 ' + rows.length + ' / ' + currentState.domains.length + ' 条';
-  const tbody = document.getElementById('tbody');
+  const tbody = document.getElementById('domainTableBody');
   if (rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" class="muted">暂无匹配的已学习 .com 域名</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="6" class="muted">暂无匹配的已学习主机记录</td></tr>';
     return;
   }
+
   tbody.innerHTML = rows.map(item => {
-    const cls = item.status === 'DIRECT' ? 'b-direct' : (item.status === 'PROXY' ? 'b-proxy' : 'b-probing');
-    const lockTag = item.locked ? '<span class="badge b-lock">LOCK</span>' : '';
-    const pendingTag = item.pendingRoute ? '<span class="badge b-probing" style="margin-left:4px">待切 ' + esc(item.pendingRoute) + '</span>' : '';
+    const cls = item.status === 'DIRECT' ? 'b-green' : (item.status === 'PROXY' ? 'b-blue' : 'b-amber');
+    const lockTag = item.locked ? '<span class="badge b-red">LOCK</span>' : '';
+    const pendingTag = item.pendingRoute ? '<span class="badge b-amber">待切 ' + esc(item.pendingRoute) + '</span>' : '';
     const unlockBtn = item.locked
-      ? '<button class="btn btn-sm" onclick="lockDomain(\'' + esc(item.domain) + '\', \'' + esc(item.route || 'PROXY') + '\', false)">解锁</button>'
+      ? '<button class="btn btn-xs" data-domain-action="unlock" data-domain="' + esc(item.domain) + '" data-route="' + esc(item.route || 'PROXY') + '">解锁</button>'
       : '';
     return '<tr>' +
-      '<td><strong>' + esc(item.domain) + '</strong>' + (item.probeHost && item.probeHost !== item.domain ? ' <span class="muted">(' + esc(item.probeHost) + ')</span>' : '') + '</td>' +
-      '<td><span class="badge ' + cls + '">' + esc(item.status) + '</span>' + pendingTag + lockTag + '</td>' +
-      '<td>' + fmtMs(item.directMs) + '</td>' +
-      '<td>' + fmtMs(item.proxyMs) + '</td>' +
-      '<td>' + fmtTime(item.lastChecked) + '</td>' +
+      '<td class="mono"><strong>' + esc(item.domain) + '</strong>' +
+        (item.probeHost && item.probeHost !== item.domain ? ' <span class="muted">(' + esc(item.probeHost) + ')</span>' : '') +
+      '</td>' +
+      '<td><span class="badge ' + cls + '">' + esc(item.status) + '</span> ' + pendingTag + ' ' + lockTag + '</td>' +
+      '<td class="mono">' + fmtMs(item.directMs) + '</td>' +
+      '<td class="mono">' + fmtMs(item.proxyMs) + '</td>' +
+      '<td class="muted">' + fmtTime(item.lastChecked) + '</td>' +
       '<td><div class="row-actions">' +
-        '<button class="btn btn-sm" onclick="lockDomain(\'' + esc(item.domain) + '\', \'DIRECT\', true)">锁定 DIRECT</button>' +
-        '<button class="btn btn-sm" onclick="lockDomain(\'' + esc(item.domain) + '\', \'PROXY\', true)">锁定 PROXY</button>' +
+        '<button class="btn btn-xs" data-domain-action="lock-direct" data-domain="' + esc(item.domain) + '">锁直连</button>' +
+        '<button class="btn btn-xs" data-domain-action="lock-proxy" data-domain="' + esc(item.domain) + '">锁代理</button>' +
         unlockBtn +
-        '<button class="btn btn-sm" onclick="recheckDomain(\'' + esc(item.domain) + '\')">复检</button>' +
+        '<button class="btn btn-xs" data-domain-action="recheck" data-domain="' + esc(item.domain) + '">复检</button>' +
       '</div></td>' +
     '</tr>';
   }).join('');
 }
 
-async function refresh() {
-  try {
-    const res = await fetch('/api/state');
-    currentState = await res.json();
-    document.getElementById('sDirect').textContent = currentState.summary.directCount;
-    document.getElementById('sProxy').textContent = currentState.summary.proxyCount;
-    document.getElementById('sQueue').textContent = currentState.summary.queueLength;
-    document.getElementById('sToday').textContent = currentState.summary.todayRequests;
-    const httpsInfo = currentState.config.https ? (' · HTTPS代理 ' + currentState.config.https) : '';
-    document.getElementById('meta').textContent =
-      'PAC/Learner ' + currentState.config.listen + ' · 本地代理(SOCKS5/HTTP/CONNECT) ' + currentState.config.upstream + httpsInfo +
-      ' · PAC 更新: ' + fmtTime(currentState.summary.pacUpdatedAt);
-    renderNodes();
-    renderCFIP();
-    renderTable();
+function populateSettingsForm(force = false) {
+  if (!currentState || !currentState.settings) return;
+  if (settingsDirty && !force) return;
+  const s = currentState.settings;
+  document.getElementById('cfgCfEnabled').checked = !!s.cfEnabled;
+  document.getElementById('cfgCfTestHost').value = s.cfTestHost || '';
+  document.getElementById('cfgCfSampleCount').value = s.cfSampleCount || 208;
+  document.getElementById('cfgCfTopCount').value = s.cfTopCount || 15;
+  document.getElementById('cfgCfRefreshMinutes').value = s.cfRefreshIntervalMinutes || 60;
+  document.getElementById('cfgCfCustomCIDRs').value = (s.cfCustomCIDRs || []).join('\n');
 
-    const interval = (currentState.cfip && currentState.cfip.scanning) ? 1500 : 4000;
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(refresh, interval);
+  document.getElementById('cfgProxyListen').value = s.proxyListen || '';
+  document.getElementById('cfgPacListen').value = s.pacListen || '';
+  document.getElementById('cfgHttpsListen').value = s.httpsListen || '';
+  document.getElementById('cfgAuthUsername').value = s.authUsername || '';
+  document.getElementById('cfgAuthPassword').value = s.authPassword || '';
+  document.getElementById('cfgDirectTimeoutMs').value = s.directTimeoutMs || 3000;
+  document.getElementById('cfgProxyTimeoutMs').value = s.proxyTimeoutMs || 4000;
+  document.getElementById('cfgDirectSlowMs').value = s.directSlowThresholdMs || 800;
+  settingsDirty = false;
+  settingsLoadedOnce = true;
+}
+
+async function saveSettings() {
+  const cidrs = document.getElementById('cfgCfCustomCIDRs').value
+    .split(/\r?\n/)
+    .map(v => v.trim())
+    .filter(Boolean);
+
+  const payload = {
+    proxyListen: document.getElementById('cfgProxyListen').value.trim(),
+    pacListen: document.getElementById('cfgPacListen').value.trim(),
+    httpsListen: document.getElementById('cfgHttpsListen').value.trim(),
+    authUsername: document.getElementById('cfgAuthUsername').value,
+    authPassword: document.getElementById('cfgAuthPassword').value,
+    directTimeoutMs: parseInt(document.getElementById('cfgDirectTimeoutMs').value, 10) || 3000,
+    proxyTimeoutMs: parseInt(document.getElementById('cfgProxyTimeoutMs').value, 10) || 4000,
+    directSlowThresholdMs: parseInt(document.getElementById('cfgDirectSlowMs').value, 10) || 800,
+    cfEnabled: document.getElementById('cfgCfEnabled').checked,
+    cfTestHost: document.getElementById('cfgCfTestHost').value.trim(),
+    cfSampleCount: parseInt(document.getElementById('cfgCfSampleCount').value, 10) || 208,
+    cfTopCount: parseInt(document.getElementById('cfgCfTopCount').value, 10) || 15,
+    cfRefreshIntervalMinutes: parseInt(document.getElementById('cfgCfRefreshMinutes').value, 10) || 60,
+    cfCustomCIDRs: cidrs
+  };
+
+  try {
+    const r = await api('/api/settings', payload);
+    settingsDirty = false;
+    await refresh(true);
+    showToast(r.restartRequired ? '配置已保存！端口或认证更改将在下次重启后生效' : '配置已保存并实时生效');
   } catch (e) {
-    console.error(e);
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(refresh, 4000);
+    showToast('保存失败: ' + e.message);
   }
 }
 
-refresh();
+async function refresh(forceSettings = false) {
+  try {
+    const res = await fetch('/api/state');
+    currentState = await res.json();
+
+    const httpsInfo = currentState.config.https ? (' · HTTPS ' + currentState.config.https) : '';
+    document.getElementById('meta').textContent =
+      '代理 ' + currentState.config.upstream + ' · PAC ' + currentState.config.listen + httpsInfo;
+
+    renderSystemToggles();
+    renderNodes();
+    renderCFIP();
+    renderRules();
+    if (!settingsLoadedOnce || forceSettings) {
+      populateSettingsForm(true);
+    }
+
+    const interval = (currentState.cfip && currentState.cfip.scanning) ? 1500 : 4000;
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => refresh(false), interval);
+  } catch (e) {
+    console.error(e);
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => refresh(false), 4000);
+  }
+}
+
+// Event bindings
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+
+document.getElementById('refreshExitBtn').addEventListener('click', () => refreshExitIP(true));
+document.getElementById('toggleAutostartHeader').addEventListener('change', e => toggleAutostart(e.target.checked));
+document.getElementById('toggleAutostartSettings').addEventListener('change', e => toggleAutostart(e.target.checked));
+document.getElementById('toggleSysProxyHeader').addEventListener('change', e => toggleSysProxy(e.target.checked));
+document.getElementById('toggleSysProxySettings').addEventListener('change', e => toggleSysProxy(e.target.checked));
+document.getElementById('copyPacHeaderBtn').addEventListener('click', copyPacUrl);
+document.getElementById('copyPacSettingsBtn').addEventListener('click', copyPacUrl);
+
+document.getElementById('addNodeBtn').addEventListener('click', async () => {
+  const el = document.getElementById('newUri');
+  const uri = el.value.trim();
+  if (!uri) return;
+  try {
+    const r = await api('/api/outbounds/add', { uri });
+    el.value = '';
+    const msg = r.added > 1 ? '已批量添加 ' + r.added + ' 个节点' : '已添加节点: ' + r.node.name;
+    showToast(r.errors && r.errors.length ? msg + '（部分失败: ' + r.errors.length + '）' : msg);
+    await refresh();
+    refreshExitIP(false);
+  } catch (e) { showToast(e.message); }
+});
+
+document.getElementById('nodesList').addEventListener('click', async e => {
+  const btn = e.target.closest('[data-node-action]');
+  if (!btn) return;
+  const action = btn.dataset.nodeAction;
+  const name = btn.dataset.name;
+  try {
+    if (action === 'select') {
+      const r = await api('/api/outbounds/select', { name });
+      const closedMsg = r.closedConns > 0 ? '，已断开 ' + r.closedConns + ' 个旧连接' : '';
+      showToast('已切换节点为 ' + name + closedMsg);
+      await refresh();
+      refreshExitIP(false);
+    } else if (action === 'test') {
+      showToast('正在测试 ' + name + ' 连通性...');
+      const r = await api('/api/outbounds/test', { name });
+      showToast(name + ' 测试成功: ' + r.latencyMs + ' ms');
+      await refresh();
+    } else if (action === 'remove') {
+      await api('/api/outbounds/remove', { name });
+      showToast('已删除节点: ' + name);
+      await refresh();
+    }
+  } catch (err) {
+    showToast(err.message);
+    await refresh();
+  }
+});
+
+document.getElementById('cfScanBtn').addEventListener('click', async () => {
+  try {
+    await api('/api/cfip/scan', {});
+    showToast('已启动全网段分散优选测速...');
+    await refresh();
+  } catch (e) { showToast(e.message); }
+});
+
+document.getElementById('cfAutoBtn').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/cfip/select', { ip: '' });
+    showToast('已恢复自动优选 IP');
+    await refresh();
+    if (r.closedConns > 0) refreshExitIP(false);
+  } catch (e) { showToast(e.message); }
+});
+
+document.getElementById('manualCfBtn').addEventListener('click', async () => {
+  const el = document.getElementById('manualCfIp');
+  const ip = el.value.trim();
+  if (!ip) return;
+  try {
+    await api('/api/cfip/select', { ip });
+    el.value = '';
+    showToast('已手动指定优选 IP 为 ' + ip);
+    await refresh();
+    refreshExitIP(false);
+  } catch (e) { showToast(e.message); }
+});
+
+document.getElementById('cfTableBody').addEventListener('click', async e => {
+  const btn = e.target.closest('[data-cf-select]');
+  if (!btn) return;
+  const ip = btn.dataset.cfSelect;
+  try {
+    await api('/api/cfip/select', { ip });
+    showToast('已切换优选 IP 为 ' + ip);
+    await refresh();
+    refreshExitIP(false);
+  } catch (err) { showToast(err.message); }
+});
+
+document.getElementById('cfFilterPills').addEventListener('click', e => {
+  const btn = e.target.closest('[data-cf-filter]');
+  if (!btn) return;
+  cfFilter = btn.dataset.cfFilter;
+  document.querySelectorAll('#cfFilterPills .pill-btn').forEach(b => b.classList.toggle('active', b === btn));
+  renderCFIP();
+});
+document.getElementById('cfSearch').addEventListener('input', renderCFIP);
+
+document.getElementById('domainFilterPills').addEventListener('click', e => {
+  const btn = e.target.closest('[data-domain-filter]');
+  if (!btn) return;
+  domainFilter = btn.dataset.domainFilter;
+  document.querySelectorAll('#domainFilterPills .pill-btn').forEach(b => b.classList.toggle('active', b === btn));
+  renderRules();
+});
+document.getElementById('domainSearch').addEventListener('input', renderRules);
+
+document.getElementById('recheckSlowBtn').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/recheck-slow', {});
+    showToast(r.queued > 0 ? '已将 ' + r.queued + ' 个慢速直连/待确认域名加入复检队列' : '暂无需要复检的慢速直连域名');
+    await refresh();
+  } catch (e) { showToast(e.message); }
+});
+
+document.getElementById('rebuildPacBtn').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/rebuild', {});
+    showToast('PAC 编译完成 (' + r.pacBytes + ' bytes)');
+    await refresh();
+  } catch (e) { showToast(e.message); }
+});
+
+document.getElementById('domainTableBody').addEventListener('click', async e => {
+  const btn = e.target.closest('[data-domain-action]');
+  if (!btn) return;
+  const action = btn.dataset.domainAction;
+  const domain = btn.dataset.domain;
+  try {
+    if (action === 'lock-direct') {
+      await api('/api/lock', { domain, route: 'DIRECT', locked: true });
+      showToast(domain + ' 已锁定为 DIRECT');
+    } else if (action === 'lock-proxy') {
+      await api('/api/lock', { domain, route: 'PROXY', locked: true });
+      showToast(domain + ' 已锁定为 PROXY');
+    } else if (action === 'unlock') {
+      await api('/api/lock', { domain, route: btn.dataset.route || 'PROXY', locked: false });
+      showToast(domain + ' 已解除锁定');
+    } else if (action === 'recheck') {
+      await api('/api/recheck', { domain });
+      showToast(domain + ' 已加入复检队列');
+    }
+    await refresh();
+  } catch (err) { showToast(err.message); }
+});
+
+document.getElementById('tab-settings').addEventListener('input', e => {
+  if (e.target.id && e.target.id.startsWith('cfg')) settingsDirty = true;
+});
+document.getElementById('tab-settings').addEventListener('change', e => {
+  if (e.target.id && e.target.id.startsWith('cfg')) settingsDirty = true;
+});
+document.getElementById('saveSettingsBtn').addEventListener('click', saveSettings);
+document.getElementById('resetSettingsBtn').addEventListener('click', () => {
+  populateSettingsForm(true);
+  showToast('已恢复为当前已保存配置');
+});
+
+refresh(true);
 refreshExitIP(false);
 </script>
 </body>

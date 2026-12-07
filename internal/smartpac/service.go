@@ -9,15 +9,19 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/uekycn-sys/smartpac/internal/autostart"
 	"github.com/uekycn-sys/smartpac/internal/cfip"
 	"github.com/uekycn-sys/smartpac/internal/config"
 	"github.com/uekycn-sys/smartpac/internal/inbound"
 	"github.com/uekycn-sys/smartpac/internal/inbound/httpproxy"
 	"github.com/uekycn-sys/smartpac/internal/inbound/mixed"
 	"github.com/uekycn-sys/smartpac/internal/outbound"
+	"github.com/uekycn-sys/smartpac/internal/outbound/vless"
+	"github.com/uekycn-sys/smartpac/internal/sysproxy"
 )
 
 const (
@@ -34,9 +38,30 @@ var dashboardHTML []byte
 type StateSnapshot struct {
 	Summary   StateSummary        `json:"summary"`
 	Config    StateConfig         `json:"config"`
+	Settings  *SettingsPayload    `json:"settings,omitempty"`
+	Autostart *autostart.Status   `json:"autostart,omitempty"`
+	SysProxy  *sysproxy.Status    `json:"sysproxy,omitempty"`
 	Outbounds []outbound.NodeInfo `json:"outbounds"`
 	CFIP      *cfip.Snapshot      `json:"cfip,omitempty"`
 	Domains   []DomainRow         `json:"domains"`
+}
+
+// SettingsPayload exposes editable configuration fields for the Web Dashboard.
+type SettingsPayload struct {
+	ProxyListen              string   `json:"proxyListen"`
+	PACListen                string   `json:"pacListen"`
+	HTTPSListen              string   `json:"httpsListen"`
+	AuthUsername             string   `json:"authUsername"`
+	AuthPassword             string   `json:"authPassword"`
+	DirectTimeoutMs          int      `json:"directTimeoutMs"`
+	ProxyTimeoutMs           int      `json:"proxyTimeoutMs"`
+	DirectSlowThresholdMs    int      `json:"directSlowThresholdMs"`
+	CFEnabled                bool     `json:"cfEnabled"`
+	CFSampleCount            int      `json:"cfSampleCount"`
+	CFTopCount               int      `json:"cfTopCount"`
+	CFRefreshIntervalMinutes int      `json:"cfRefreshIntervalMinutes"`
+	CFTestHost               string   `json:"cfTestHost"`
+	CFCustomCIDRs            []string `json:"cfCustomCIDRs"`
 }
 
 // StateSummary aggregates learned domain counts and queue size.
@@ -48,11 +73,13 @@ type StateSummary struct {
 	PACUpdatedAt  *string `json:"pacUpdatedAt"`
 }
 
-// StateConfig exposes listen addresses for the dashboard.
+// StateConfig exposes listen addresses and local paths for the dashboard.
 type StateConfig struct {
-	Listen   string `json:"listen"`
-	Upstream string `json:"upstream"`
-	HTTPS    string `json:"https,omitempty"`
+	Listen     string `json:"listen"`
+	Upstream   string `json:"upstream"`
+	HTTPS      string `json:"https,omitempty"`
+	PACURL     string `json:"pacUrl,omitempty"`
+	ConfigPath string `json:"configPath,omitempty"`
 }
 
 // DomainRow represents a single .com domain record in GET /api/state.
@@ -77,10 +104,13 @@ type probeJob struct {
 
 // Service implements the self-learning Smart PAC proxy, dual-channel prober, PAC compiler, and Web Dashboard.
 type Service struct {
-	cfg       *config.Config
-	outbounds *outbound.Manager
-	cfipMgr   *cfip.Manager
-	pacOpts   PACOptions
+	cfg          *config.Config
+	configPath   string
+	outbounds    *outbound.Manager
+	cfipMgr      *cfip.Manager
+	autostartMgr *autostart.Manager
+	sysProxyMgr  *sysproxy.Manager
+	pacOpts      PACOptions
 
 	mu                  sync.Mutex
 	store               *Store
@@ -138,6 +168,55 @@ func (s *Service) SetCFIPManager(m *cfip.Manager) {
 	s.mu.Lock()
 	s.cfipMgr = m
 	s.mu.Unlock()
+}
+
+// SetConfigPath configures where dashboard settings and node changes are persisted.
+func (s *Service) SetConfigPath(path string) {
+	s.mu.Lock()
+	s.configPath = path
+	s.mu.Unlock()
+}
+
+// SetAutostartManager attaches an OS silent autostart manager.
+func (s *Service) SetAutostartManager(m *autostart.Manager) {
+	s.mu.Lock()
+	s.autostartMgr = m
+	s.mu.Unlock()
+}
+
+// SetSysProxyManager attaches an OS system PAC proxy manager.
+func (s *Service) SetSysProxyManager(m *sysproxy.Manager) {
+	s.mu.Lock()
+	s.sysProxyMgr = m
+	s.mu.Unlock()
+}
+
+// SyncOutboundsConfig updates cfg with node changes and saves config.json safely.
+func (s *Service) SyncOutboundsConfig(activeName string, allURIs []string) {
+	s.mu.Lock()
+	s.cfg.ActiveNode = activeName
+	s.cfg.Nodes = append([]string(nil), allURIs...)
+	var cfMgr *cfip.Manager
+	var cfTestHostEmpty bool
+	if s.cfipMgr != nil {
+		cfMgr = s.cfipMgr
+		cfTestHostEmpty = s.cfg.CFOptimize == nil || strings.TrimSpace(s.cfg.CFOptimize.TestHost) == ""
+	}
+	cfgPath := s.configPath
+	var saveErr error
+	if cfgPath != "" {
+		saveErr = s.cfg.Save(cfgPath)
+	}
+	s.mu.Unlock()
+
+	if cfMgr != nil && cfTestHostEmpty {
+		if host := vless.ExtractCFTestHost(allURIs); host != "" {
+			cfMgr.SetTestHost(host)
+		}
+	}
+	if saveErr != nil {
+		log.Printf("[smartpac] warning: failed to save config %s: %v", cfgPath, saveErr)
+	}
 }
 
 // CloseIdleConnections closes any idle pooled outbound HTTP connections held by the PAC HTTP proxy handler.
@@ -320,6 +399,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleAPICFIPScan(w, r)
 	case "/api/cfip/select":
 		s.handleAPICFIPSelect(w, r)
+	case "/api/settings":
+		s.handleAPISettings(w, r)
+	case "/api/autostart":
+		s.handleAPIAutostart(w, r)
+	case "/api/sysproxy":
+		s.handleAPISysProxy(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -504,14 +589,28 @@ func (s *Service) handleAPIOutboundExitIP(w http.ResponseWriter, r *http.Request
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	ip, nodeName, ms, err := s.outbounds.CheckExitIP(ctx)
+	info, err := s.outbounds.CheckExitIPInfo(ctx)
 	if err != nil {
+		nodeName := ""
+		if info != nil {
+			nodeName = info.Node
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "node": nodeName})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ip": ip, "node": nodeName, "latencyMs": ms})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"ip":          info.IP,
+		"node":        info.Node,
+		"latencyMs":   info.LatencyMs,
+		"countryCode": info.CountryCode,
+		"country":     info.Country,
+		"city":        info.City,
+		"isp":         info.ISP,
+		"geminiSafe":  info.GeminiSafe,
+	})
 }
 
 func (s *Service) handleAPICFIPStatus(w http.ResponseWriter, r *http.Request) {
@@ -610,12 +709,36 @@ func (s *Service) handleAPIOutboundAdd(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	info, err := s.outbounds.AddURI(body.URI)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	lines := strings.Split(body.URI, "\n")
+	var added []outbound.NodeInfo
+	var errs []string
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		info, err := s.outbounds.AddURI(line)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		added = append(added, info)
+	}
+	if len(added) == 0 {
+		msg := "请输入有效的节点链接"
+		if len(errs) > 0 {
+			msg = strings.Join(errs, "; ")
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node": info})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"node":   added[0],
+		"nodes":  added,
+		"added":  len(added),
+		"errors": errs,
+	})
 }
 
 func (s *Service) handleAPIOutboundRemove(w http.ResponseWriter, r *http.Request) {
@@ -1098,6 +1221,14 @@ func (s *Service) GetStateSnapshot() StateSnapshot {
 	queueLen := len(s.probeQueue) + len(s.activeSet)
 	pacUpdatedAt := s.store.PACUpdatedAt
 	cfMgr := s.cfipMgr
+	asMgr := s.autostartMgr
+	spMgr := s.sysProxyMgr
+	settingsPayload := s.buildSettingsPayloadLocked()
+	cfgPath := s.configPath
+	proxyListen := s.cfg.ProxyListen
+	pacListen := s.cfg.PACListen
+	httpsListen := s.cfg.HTTPSListen
+	pacURL := "http://" + net.JoinHostPort(s.pacOpts.ListenHost, s.pacOpts.ListenPort) + "/1180.pac.txt"
 	s.mu.Unlock()
 
 	var nodes []outbound.NodeInfo
@@ -1109,6 +1240,16 @@ func (s *Service) GetStateSnapshot() StateSnapshot {
 		snap := cfMgr.Snapshot()
 		cfSnap = &snap
 	}
+	var asStatus *autostart.Status
+	if asMgr != nil {
+		st := asMgr.Status()
+		asStatus = &st
+	}
+	var spStatus *sysproxy.Status
+	if spMgr != nil {
+		st := spMgr.Status()
+		spStatus = &st
+	}
 
 	return StateSnapshot{
 		Summary: StateSummary{
@@ -1119,14 +1260,256 @@ func (s *Service) GetStateSnapshot() StateSnapshot {
 			PACUpdatedAt:  pacUpdatedAt,
 		},
 		Config: StateConfig{
-			Listen:   s.cfg.PACListen,
-			Upstream: s.cfg.ProxyListen,
-			HTTPS:    s.cfg.HTTPSListen,
+			Listen:     pacListen,
+			Upstream:   proxyListen,
+			HTTPS:      httpsListen,
+			PACURL:     pacURL,
+			ConfigPath: cfgPath,
 		},
+		Settings:  settingsPayload,
+		Autostart: asStatus,
+		SysProxy:  spStatus,
 		Outbounds: nodes,
 		CFIP:      cfSnap,
 		Domains:   rows,
 	}
+}
+
+func (s *Service) buildSettingsPayloadLocked() *SettingsPayload {
+	if s.cfg == nil {
+		return nil
+	}
+	cf := s.cfg.CFOptimize
+	if cf == nil {
+		cf = &config.CFOptimizeConfig{}
+	}
+	customCIDRs := make([]string, len(cf.CustomCIDRs))
+	copy(customCIDRs, cf.CustomCIDRs)
+	return &SettingsPayload{
+		ProxyListen:              s.cfg.ProxyListen,
+		PACListen:                s.cfg.PACListen,
+		HTTPSListen:              s.cfg.HTTPSListen,
+		AuthUsername:             s.cfg.AuthUsername,
+		AuthPassword:             s.cfg.AuthPassword,
+		DirectTimeoutMs:          s.cfg.DirectTimeoutMs,
+		ProxyTimeoutMs:           s.cfg.ProxyTimeoutMs,
+		DirectSlowThresholdMs:    s.cfg.DirectSlowThresholdMs,
+		CFEnabled:                s.cfg.CFOptimizeEnabled(),
+		CFSampleCount:            cf.SampleCount,
+		CFTopCount:               cf.TopCount,
+		CFRefreshIntervalMinutes: cf.RefreshIntervalMinutes,
+		CFTestHost:               cf.TestHost,
+		CFCustomCIDRs:            customCIDRs,
+	}
+}
+
+func (s *Service) handleAPISettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		s.mu.Lock()
+		payload := s.buildSettingsPayloadLocked()
+		cfgPath := s.configPath
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"configPath": cfgPath,
+			"settings":   payload,
+		})
+	case http.MethodPost:
+		var body SettingsPayload
+		if err := readJSONBody(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := validateListenAddr("proxyListen", body.ProxyListen); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := validateListenAddr("pacListen", body.PACListen); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if strings.TrimSpace(body.HTTPSListen) != "" {
+			if err := validateListenAddr("httpsListen", body.HTTPSListen); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+
+		var cleanedCIDRs []string
+		for _, raw := range body.CFCustomCIDRs {
+			c := strings.TrimSpace(raw)
+			if c == "" {
+				continue
+			}
+			if _, _, err := net.ParseCIDR(c); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效的自定义 CIDR: " + c})
+				return
+			}
+			cleanedCIDRs = append(cleanedCIDRs, c)
+		}
+
+		s.mu.Lock()
+		restartRequired := strings.TrimSpace(body.ProxyListen) != s.cfg.ProxyListen ||
+			strings.TrimSpace(body.PACListen) != s.cfg.PACListen ||
+			strings.TrimSpace(body.HTTPSListen) != s.cfg.HTTPSListen ||
+			body.AuthUsername != s.cfg.AuthUsername ||
+			body.AuthPassword != s.cfg.AuthPassword
+
+		s.cfg.ProxyListen = strings.TrimSpace(body.ProxyListen)
+		s.cfg.PACListen = strings.TrimSpace(body.PACListen)
+		s.cfg.HTTPSListen = strings.TrimSpace(body.HTTPSListen)
+		s.cfg.AuthUsername = body.AuthUsername
+		s.cfg.AuthPassword = body.AuthPassword
+		if body.DirectTimeoutMs > 0 {
+			s.cfg.DirectTimeoutMs = body.DirectTimeoutMs
+		}
+		if body.ProxyTimeoutMs > 0 {
+			s.cfg.ProxyTimeoutMs = body.ProxyTimeoutMs
+		}
+		if body.DirectSlowThresholdMs > 0 {
+			s.cfg.DirectSlowThresholdMs = body.DirectSlowThresholdMs
+		}
+		if s.cfg.CFOptimize == nil {
+			s.cfg.CFOptimize = &config.CFOptimizeConfig{}
+		}
+		enabled := body.CFEnabled
+		s.cfg.CFOptimize.Enabled = &enabled
+		if body.CFSampleCount > 0 {
+			s.cfg.CFOptimize.SampleCount = body.CFSampleCount
+		}
+		if body.CFTopCount > 0 {
+			s.cfg.CFOptimize.TopCount = body.CFTopCount
+		}
+		if body.CFRefreshIntervalMinutes > 0 {
+			s.cfg.CFOptimize.RefreshIntervalMinutes = body.CFRefreshIntervalMinutes
+		}
+		s.cfg.CFOptimize.TestHost = strings.TrimSpace(body.CFTestHost)
+		s.cfg.CFOptimize.CustomCIDRs = cleanedCIDRs
+
+		if s.outbounds != nil {
+			s.cfg.ActiveNode = ""
+			if info, ok := s.outbounds.ActiveInfo(); ok {
+				s.cfg.ActiveNode = info.Name
+			}
+		}
+
+		cfgPath := s.configPath
+		var saveErr error
+		if cfgPath != "" {
+			saveErr = s.cfg.Save(cfgPath)
+		}
+
+		cfMgr := s.cfipMgr
+		testHost := s.cfg.CFOptimize.TestHost
+		if testHost == "" && len(s.cfg.Nodes) > 0 {
+			testHost = vless.ExtractCFTestHost(s.cfg.Nodes)
+		}
+		cfOpts := cfip.Options{
+			Enabled:         s.cfg.CFOptimizeEnabled(),
+			SampleCount:     s.cfg.CFOptimize.SampleCount,
+			Concurrency:     s.cfg.CFOptimize.Concurrency,
+			Timeout:         time.Duration(s.cfg.CFOptimize.TimeoutMs) * time.Millisecond,
+			TopCount:        s.cfg.CFOptimize.TopCount,
+			RefreshInterval: time.Duration(s.cfg.CFOptimize.RefreshIntervalMinutes) * time.Minute,
+			CacheFile:       s.cfg.CFOptimize.CacheFile,
+			TestHost:        testHost,
+			CustomCIDRs:     cleanedCIDRs,
+		}
+		savedSettings := s.buildSettingsPayloadLocked()
+		s.mu.Unlock()
+
+		if saveErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存配置失败: " + saveErr.Error()})
+			return
+		}
+		if cfMgr != nil {
+			cfMgr.UpdateOptions(cfOpts)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":              true,
+			"restartRequired": restartRequired,
+			"configPath":      cfgPath,
+			"settings":        savedSettings,
+		})
+	default:
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func validateListenAddr(field, val string) error {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return &listenAddrError{field: field, value: val}
+	}
+	_, port, err := net.SplitHostPort(trimmed)
+	if err != nil || port == "" {
+		return &listenAddrError{field: field, value: val}
+	}
+	return nil
+}
+
+type listenAddrError struct {
+	field string
+	value string
+}
+
+func (e *listenAddrError) Error() string {
+	return e.field + " 地址格式无效（需为 host:port，例如 127.0.0.1:1180）: " + e.value
+}
+
+func (s *Service) handleAPIAutostart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	mgr := s.autostartMgr
+	s.mu.Unlock()
+	if mgr == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "开机自启管理器未初始化"})
+		return
+	}
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	st, err := mgr.SetEnabled(body.Enabled)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "autostart": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "autostart": st})
+}
+
+func (s *Service) handleAPISysProxy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	mgr := s.sysProxyMgr
+	s.mu.Unlock()
+	if mgr == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "系统代理管理器未初始化"})
+		return
+	}
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	st, err := mgr.SetEnabled(body.Enabled)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "sysproxy": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sysproxy": st})
 }
 
 func readJSONBody(r *http.Request, dst any) error {
