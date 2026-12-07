@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -832,6 +833,9 @@ func (s *Service) pumpProbeQueueLocked() {
 
 		go func(j probeJob) {
 			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[smartpac] probe panic for %s: %v", j.host, r)
+				}
 				s.mu.Lock()
 				delete(s.activeSet, j.host)
 				s.pumpProbeQueueLocked()
@@ -1046,6 +1050,9 @@ func (s *Service) GetStateSnapshot() StateSnapshot {
 	proxyCount := 0
 	for _, domain := range domains {
 		e := s.store.Domains[domain]
+		if e == nil {
+			continue
+		}
 		_, isActive := s.activeSet[domain]
 		_, isQueued := s.queuedSet[domain]
 		isProbing := isActive || isQueued

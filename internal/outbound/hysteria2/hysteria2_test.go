@@ -1,9 +1,16 @@
 package hysteria2
 
 import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/apernet/hysteria/core/v2/client"
+	coreErrs "github.com/apernet/hysteria/core/v2/errors"
 	"github.com/apernet/hysteria/extras/v2/transport/udphop"
 )
 
@@ -67,5 +74,178 @@ func TestParseURI_Hy2SchemeUserPassObfsPin(t *testing.T) {
 	defer ob.Close()
 	if ob.Protocol() != "hysteria2" {
 		t.Errorf("Protocol = %q, want hysteria2", ob.Protocol())
+	}
+}
+
+type fakeHyClient struct {
+	tcpFn   func(addr string) (net.Conn, error)
+	closed  atomic.Bool
+	closes  atomic.Int32
+	closeCh chan struct{}
+}
+
+func newFakeHyClient(tcpFn func(addr string) (net.Conn, error)) *fakeHyClient {
+	return &fakeHyClient{tcpFn: tcpFn, closeCh: make(chan struct{})}
+}
+
+func (f *fakeHyClient) TCP(addr string) (net.Conn, error) {
+	return f.tcpFn(addr)
+}
+
+func (f *fakeHyClient) UDP() (client.HyUDPConn, error) {
+	return nil, errors.New("unsupported")
+}
+
+func (f *fakeHyClient) Close() error {
+	f.closes.Add(1)
+	if f.closed.CompareAndSwap(false, true) {
+		close(f.closeCh)
+	}
+	return nil
+}
+
+func TestDialContext_CoalescesReconnectAndHonorsTimeout(t *testing.T) {
+	releaseConnect := make(chan struct{})
+	var connectCalls atomic.Int32
+	fc := newFakeHyClient(func(addr string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	})
+
+	ob := &Outbound{
+		cfg: &Config{Name: "test"},
+		newClient: func() (client.Client, error) {
+			connectCalls.Add(1)
+			<-releaseConnect
+			return fc, nil
+		},
+	}
+	defer ob.Close()
+
+	// Launch 5 callers with short timeouts while newClient is blocked.
+	var wg sync.WaitGroup
+	errs := make([]error, 5)
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+			defer cancel()
+			_, errs[idx] = ob.DialContext(ctx, "tcp", "example.com:443")
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("caller %d err = %v, want context.DeadlineExceeded", i, err)
+		}
+	}
+	if got := connectCalls.Load(); got != 1 {
+		t.Fatalf("connectCalls = %d, want 1 (coalesced singleflight)", got)
+	}
+
+	// Unblock connect; subsequent DialContext should reuse the established client without reconnecting.
+	close(releaseConnect)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		conn, err := ob.DialContext(ctx, "tcp", "example.com:443")
+		cancel()
+		if err == nil {
+			_ = conn.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected reused connection after connect completed, got %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := connectCalls.Load(); got != 1 {
+		t.Fatalf("connectCalls after reuse = %d, want 1", got)
+	}
+}
+
+func TestDialContext_ClosedErrorClosesOldClientAndRetries(t *testing.T) {
+	var connectCalls atomic.Int32
+	first := newFakeHyClient(func(addr string) (net.Conn, error) {
+		return nil, coreErrs.ClosedError{Err: errors.New("idle timeout")}
+	})
+	second := newFakeHyClient(func(addr string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	})
+
+	ob := &Outbound{
+		cfg:    &Config{Name: "test"},
+		client: first,
+		newClient: func() (client.Client, error) {
+			connectCalls.Add(1)
+			return second, nil
+		},
+	}
+	defer ob.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	conn, err := ob.DialContext(ctx, "tcp", "example.com:443")
+	if err != nil {
+		t.Fatalf("expected transparent retry after ClosedError, got %v", err)
+	}
+	_ = conn.Close()
+
+	select {
+	case <-first.closeCh:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected invalidated old client to be closed")
+	}
+	if got := first.closes.Load(); got != 1 {
+		t.Fatalf("first.closes = %d, want 1", got)
+	}
+	if got := connectCalls.Load(); got != 1 {
+		t.Fatalf("connectCalls = %d, want 1", got)
+	}
+}
+
+func TestClose_ClosesLateConnectedClient(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	lateClient := newFakeHyClient(func(addr string) (net.Conn, error) {
+		return nil, errors.New("unused")
+	})
+
+	ob := &Outbound{
+		cfg: &Config{Name: "test"},
+		newClient: func() (client.Client, error) {
+			close(entered)
+			<-release
+			return lateClient, nil
+		},
+	}
+
+	dialDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, err := ob.DialContext(ctx, "tcp", "example.com:443")
+		dialDone <- err
+	}()
+
+	<-entered
+	if err := ob.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	close(release)
+
+	err := <-dialDone
+	if !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("DialContext err = %v, want net.ErrClosed", err)
+	}
+	select {
+	case <-lateClient.closeCh:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected late client created after Close() to be closed")
 	}
 }

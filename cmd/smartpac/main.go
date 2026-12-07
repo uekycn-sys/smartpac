@@ -223,11 +223,13 @@ func main() {
 
 	printBanner(logOut, cfg, mgr)
 
+	var exitErr error
 	select {
 	case <-ctx.Done():
 		log.Println("[smartpac] shutting down...")
 	case err := <-errCh:
 		log.Printf("[smartpac] server error: %v", err)
+		exitErr = err
 		stop()
 	}
 
@@ -236,6 +238,34 @@ func main() {
 	if tlsProxy != nil {
 		_ = tlsProxy.Close()
 	}
+	if exitErr != nil {
+		_ = mgr.Close()
+		os.Exit(1)
+	}
+}
+
+type bestEffortMultiWriter []io.Writer
+
+func (mw bestEffortMultiWriter) Write(p []byte) (int, error) {
+	var firstErr error
+	wroteAny := false
+	for _, w := range mw {
+		if w == nil {
+			continue
+		}
+		if _, err := w.Write(p); err == nil {
+			wroteAny = true
+		} else if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if wroteAny {
+		return len(p), nil
+	}
+	if firstErr != nil {
+		return 0, firstErr
+	}
+	return len(p), nil
 }
 
 func setupLogging(logFile string) io.Writer {
@@ -251,9 +281,9 @@ func setupLogging(logFile string) io.Writer {
 	if err != nil {
 		return os.Stdout
 	}
-	w := io.MultiWriter(os.Stderr, f)
-	log.SetOutput(w)
-	return io.MultiWriter(os.Stdout, f)
+	// Put log file first and ignore invalid stdio handle errors on Windows GUI builds (-H=windowsgui).
+	log.SetOutput(bestEffortMultiWriter{f, os.Stderr})
+	return bestEffortMultiWriter{f, os.Stdout}
 }
 
 func printBanner(w io.Writer, cfg *config.Config, mgr *outbound.Manager) {

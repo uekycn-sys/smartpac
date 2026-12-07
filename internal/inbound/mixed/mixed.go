@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"sync"
@@ -24,6 +25,7 @@ type Server struct {
 	httpCloser  func()
 
 	mu       sync.Mutex
+	closed   bool
 	listener net.Listener
 	httpLn   *chanListener
 	httpSrv  *http.Server
@@ -85,7 +87,9 @@ func (s *Server) Start(ctx context.Context) error {
 	s.mu.Unlock()
 
 	go func() {
-		_ = httpSrv.Serve(httpLn)
+		if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			log.Printf("[mixed] http server stopped: %v", err)
+		}
 	}()
 
 	go func() {
@@ -93,19 +97,45 @@ func (s *Server) Start(ctx context.Context) error {
 		_ = s.Close()
 	}()
 
+	var tempDelay time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 				return nil
 			}
-			return err
+			if tempDelay == 0 {
+				tempDelay = 5 * time.Millisecond
+			} else {
+				tempDelay *= 2
+			}
+			if tempDelay > time.Second {
+				tempDelay = time.Second
+			}
+			log.Printf("[mixed] accept error on %s (retrying in %v): %v", s.addr, tempDelay, err)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(tempDelay):
+			}
+			continue
 		}
+		tempDelay = 0
 		go s.dispatch(ctx, conn)
 	}
 }
 
 func (s *Server) dispatch(ctx context.Context, raw net.Conn) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[mixed] panic handling connection %v: %v", raw.RemoteAddr(), r)
+			_ = raw.Close()
+		}
+	}()
+
 	pc := inbound.NewPeekConn(raw)
 	_ = pc.SetReadDeadline(time.Now().Add(10 * time.Second))
 	b, err := pc.Reader.Peek(1)
@@ -134,6 +164,7 @@ func (s *Server) CloseIdleConnections() {
 // Close shuts down the listener and embedded HTTP server.
 func (s *Server) Close() error {
 	s.mu.Lock()
+	s.closed = true
 	ln := s.listener
 	httpLn := s.httpLn
 	httpSrv := s.httpSrv

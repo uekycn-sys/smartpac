@@ -5,13 +5,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"log"
 	"net"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/apernet/hysteria/core/v2/client"
+	coreErrs "github.com/apernet/hysteria/core/v2/errors"
 	"github.com/apernet/hysteria/extras/v2/obfs"
 	"github.com/apernet/hysteria/extras/v2/transport/udphop"
 	"github.com/uekycn-sys/smartpac/internal/outbound"
@@ -25,13 +28,21 @@ func init() {
 	outbound.Register("hy2", factory)
 }
 
+type connectCall struct {
+	done   chan struct{}
+	client client.Client
+	err    error
+}
+
 // Outbound implements a Hysteria2 client outbound with optional UDP port hopping (mport) and obfs.
 type Outbound struct {
-	cfg    *Config
-	client client.Client
+	cfg       *Config
+	newClient func() (client.Client, error)
 
-	mu     sync.Mutex
-	closed bool
+	mu         sync.Mutex
+	client     client.Client
+	connecting *connectCall
+	closed     bool
 }
 
 // New constructs a lazy, auto-reconnecting Hysteria2 Outbound from a hysteria2:// or hy2:// URI.
@@ -41,20 +52,19 @@ func New(rawURI string) (*Outbound, error) {
 		return nil, err
 	}
 
-	hyClient, err := client.NewReconnectableClient(
-		func() (*client.Config, error) {
-			return buildClientConfig(cfg)
-		},
-		func(_ client.Client, _ *client.HandshakeInfo, _ int) {},
-		true, // lazy connect on first DialContext
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create hysteria2 client: %w", err)
-	}
-
 	return &Outbound{
-		cfg:    cfg,
-		client: hyClient,
+		cfg: cfg,
+		newClient: func() (client.Client, error) {
+			cCfg, err := buildClientConfig(cfg)
+			if err != nil {
+				return nil, err
+			}
+			hyClient, _, err := client.NewClient(cCfg)
+			if err != nil {
+				return nil, err
+			}
+			return hyClient, nil
+		},
 	}, nil
 }
 
@@ -169,6 +179,109 @@ func (o *Outbound) Protocol() string { return "hysteria2" }
 func (o *Outbound) Address() string  { return o.cfg.ServerAddr() }
 func (o *Outbound) RawURI() string   { return o.cfg.RawURI }
 
+func isClosedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var closedErr coreErrs.ClosedError
+	return errors.As(err, &closedErr)
+}
+
+func (o *Outbound) getOrConnect(ctx context.Context) (c client.Client, reused bool, err error) {
+	o.mu.Lock()
+	if o.closed {
+		o.mu.Unlock()
+		return nil, false, net.ErrClosed
+	}
+	if o.client != nil {
+		c := o.client
+		o.mu.Unlock()
+		return c, true, nil
+	}
+	call := o.connecting
+	if call == nil {
+		call = &connectCall{done: make(chan struct{})}
+		o.connecting = call
+		go o.runConnect(call)
+	}
+	o.mu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	case <-call.done:
+		if call.err != nil {
+			return nil, false, call.err
+		}
+		return call.client, false, nil
+	}
+}
+
+func (o *Outbound) runConnect(call *connectCall) {
+	var c client.Client
+	var err error
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[hysteria2] connect panic: %v", r)
+			err = fmt.Errorf("hysteria2 connect panic: %v", r)
+			if c != nil {
+				_ = c.Close()
+				c = nil
+			}
+		}
+
+		var oldToClose client.Client
+		o.mu.Lock()
+		if o.connecting == call {
+			o.connecting = nil
+		}
+		if err == nil && c != nil {
+			if o.closed {
+				err = net.ErrClosed
+			} else {
+				if o.client != nil && o.client != c {
+					oldToClose = o.client
+				}
+				o.client = c
+			}
+		}
+		o.mu.Unlock()
+
+		if oldToClose != nil {
+			go func() {
+				_ = oldToClose.Close()
+			}()
+		}
+		if err == net.ErrClosed && c != nil {
+			_ = c.Close()
+			c = nil
+		}
+		call.client = c
+		call.err = err
+		close(call.done)
+	}()
+
+	c, err = o.newClient()
+}
+
+func (o *Outbound) invalidateClient(bad client.Client) {
+	if bad == nil {
+		return
+	}
+	o.mu.Lock()
+	var toClose client.Client
+	if o.client == bad {
+		o.client = nil
+		toClose = bad
+	}
+	o.mu.Unlock()
+	if toClose != nil {
+		go func() {
+			_ = toClose.Close()
+		}()
+	}
+}
+
 // DialContext opens a TCP stream through Hysteria2 while honoring ctx cancellation/timeouts.
 func (o *Outbound) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	if !strings.HasPrefix(strings.ToLower(network), "tcp") {
@@ -178,34 +291,52 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 		return nil, err
 	}
 
-	o.mu.Lock()
-	closed := o.closed
-	o.mu.Unlock()
-	if closed {
-		return nil, net.ErrClosed
-	}
-
 	type result struct {
 		conn net.Conn
 		err  error
 	}
-	ch := make(chan result, 1)
-	go func() {
-		conn, err := o.client.TCP(address)
-		ch <- result{conn: conn, err: err}
-	}()
 
-	select {
-	case <-ctx.Done():
+	for attempt := 0; attempt < 2; attempt++ {
+		c, reused, err := o.getOrConnect(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		ch := make(chan result, 1)
 		go func() {
-			if r := <-ch; r.conn != nil {
-				_ = r.conn.Close()
-			}
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[hysteria2] TCP dial panic for %s: %v", address, r)
+					ch <- result{err: fmt.Errorf("hysteria2 tcp panic: %v", r)}
+				}
+			}()
+			conn, err := c.TCP(address)
+			ch <- result{conn: conn, err: err}
 		}()
-		return nil, ctx.Err()
-	case r := <-ch:
-		return r.conn, r.err
+
+		select {
+		case <-ctx.Done():
+			go func(cl client.Client) {
+				r := <-ch
+				if r.conn != nil {
+					_ = r.conn.Close()
+				}
+				if isClosedErr(r.err) {
+					o.invalidateClient(cl)
+				}
+			}(c)
+			return nil, ctx.Err()
+		case r := <-ch:
+			if isClosedErr(r.err) {
+				o.invalidateClient(c)
+				if reused && attempt == 0 && ctx.Err() == nil {
+					continue
+				}
+			}
+			return r.conn, r.err
+		}
 	}
+	return nil, net.ErrClosed
 }
 
 // Close closes the underlying Hysteria2 client.
@@ -216,6 +347,11 @@ func (o *Outbound) Close() error {
 		return nil
 	}
 	o.closed = true
+	c := o.client
+	o.client = nil
 	o.mu.Unlock()
-	return o.client.Close()
+	if c != nil {
+		return c.Close()
+	}
+	return nil
 }
