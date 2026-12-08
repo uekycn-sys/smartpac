@@ -497,6 +497,32 @@ func (m *Manager) CurrentIP() string {
 	return m.currentIP
 }
 
+// BackupIP returns the highest-scoring non-cooled-down candidate IP other than excludeIP,
+// preferring non-restricted Gemini regions. Returns "" if no suitable backup exists.
+func (m *Manager) BackupIP(excludeIP string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !m.opts.Enabled {
+		return ""
+	}
+	now := time.Now()
+	isCooledDown := func(ip string) bool {
+		until, ok := m.failedUntil[ip]
+		return !ok || !now.Before(until)
+	}
+	for _, c := range m.candidates {
+		if c.IP != "" && c.IP != excludeIP && c.GeminiSafe != "restricted" && isCooledDown(c.IP) {
+			return c.IP
+		}
+	}
+	for _, c := range m.candidates {
+		if c.IP != "" && c.IP != excludeIP && isCooledDown(c.IP) {
+			return c.IP
+		}
+	}
+	return ""
+}
+
 // Start runs an initial scan if needed and schedules periodic background refreshes until ctx is cancelled.
 func (m *Manager) Start(ctx context.Context) {
 	m.mu.RLock()

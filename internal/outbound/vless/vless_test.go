@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -394,5 +396,51 @@ func TestVlessTLSSessionCacheAndConcurrentClose(t *testing.T) {
 			_ = conn.Close()
 		}()
 		wg.Wait()
+	}
+}
+
+func TestDialTCPHedged_FallsBackToFastBackup(t *testing.T) {
+	// Blackhole primary using TEST-NET-2 or a non-listening/slow listener;
+	// use a local listener that is never accepted? No, OS backlog accepts SYN immediately.
+	// Instead use a closed port vs fast listener, or test hedgeDelay with an unaccepted/slow path:
+	// On Windows loopback, dialing an unused port returns ECONNREFUSED quickly (~1-2s on Windows!).
+	// Wait: Windows loopback RST takes ~2s! Even better: let's test both:
+	// 1) primary is 192.0.2.1 (RFC 5737 TEST-NET-1, blackhole/hangs) and backup is fast 127.0.0.1 listener.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	conn, usedBackup, err := dialTCPHedged(ctx, "192.0.2.1:443", ln.Addr().String(), 80*time.Millisecond)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("dialTCPHedged failed: %v", err)
+	}
+	defer conn.Close()
+
+	if !usedBackup {
+		t.Fatalf("expected usedBackup=true when primary hangs")
+	}
+	if elapsed > 1000*time.Millisecond {
+		t.Fatalf("dialTCPHedged took %v, expected fast backup fallback", elapsed)
+	}
+
+	select {
+	case srvConn := <-accepted:
+		_ = srvConn.Close()
+	case <-time.After(time.Second):
+		t.Fatalf("backup listener did not receive connection")
 	}
 }

@@ -249,3 +249,44 @@ func TestClose_ClosesLateConnectedClient(t *testing.T) {
 		t.Fatalf("expected late client created after Close() to be closed")
 	}
 }
+
+func TestParseURI_BandwidthAndFastOpen(t *testing.T) {
+	cfg, err := ParseURI("hysteria2://pass@127.0.0.1:443?upmbps=30&downmbps=150#Hy2-Brutal")
+	if err != nil {
+		t.Fatalf("ParseURI failed: %v", err)
+	}
+	if !cfg.FastOpen {
+		t.Errorf("FastOpen = false, want true by default")
+	}
+	if cfg.UpBps != 30_000_000/8 {
+		t.Errorf("UpBps = %d, want %d", cfg.UpBps, 30_000_000/8)
+	}
+	if cfg.DownBps != 150_000_000/8 {
+		t.Errorf("DownBps = %d, want %d", cfg.DownBps, 150_000_000/8)
+	}
+
+	cCfg, err := buildClientConfig(cfg)
+	if err != nil {
+		t.Fatalf("buildClientConfig failed: %v", err)
+	}
+	if !cCfg.FastOpen {
+		t.Errorf("client.Config.FastOpen = false, want true")
+	}
+	if cCfg.BandwidthConfig.MaxTx != cfg.UpBps || cCfg.BandwidthConfig.MaxRx != cfg.DownBps {
+		t.Errorf("BandwidthConfig = %+v, want MaxTx=%d MaxRx=%d", cCfg.BandwidthConfig, cfg.UpBps, cfg.DownBps)
+	}
+
+	cfg2, err := ParseURI("hy2://pass@127.0.0.1:443?up=50mbps&down=1gbps&fastopen=0#Hy2-Units")
+	if err != nil {
+		t.Fatalf("ParseURI failed: %v", err)
+	}
+	if cfg2.FastOpen {
+		t.Errorf("FastOpen = true, want false when fastopen=0")
+	}
+	if cfg2.UpBps != 50_000_000/8 {
+		t.Errorf("UpBps = %d, want %d", cfg2.UpBps, 50_000_000/8)
+	}
+	if cfg2.DownBps != 1_000_000_000/8 {
+		t.Errorf("DownBps = %d, want %d", cfg2.DownBps, 1_000_000_000/8)
+	}
+}

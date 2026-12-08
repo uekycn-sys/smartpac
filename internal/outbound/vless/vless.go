@@ -36,12 +36,18 @@ const (
 	defaultDialWait      = 15 * time.Second
 )
 
+var tcpHedgeDelay = 280 * time.Millisecond
+
 // CFIPResolver provides Cloudflare optimal edge IP resolution and health feedback.
 type CFIPResolver interface {
 	IsCloudflareHost(ctx context.Context, host string) (bool, error)
 	CurrentIP() string
 	ReportSuccess(ip string)
 	ReportFailure(ip string)
+}
+
+type cfBackupResolver interface {
+	BackupIP(excludeIP string) string
 }
 
 var (
@@ -189,6 +195,126 @@ func (o *Outbound) resolveDialAddr(ctx context.Context) (dialAddr string, optIP 
 	return o.cfg.ServerAddr(), ""
 }
 
+func (o *Outbound) resolveBackupDialAddr(primaryIP string) (dialAddr string, optIP string) {
+	if primaryIP == "" {
+		return o.cfg.ServerAddr(), ""
+	}
+	if r := getCFIPResolver(); r != nil {
+		if br, ok := r.(cfBackupResolver); ok {
+			if bIP := br.BackupIP(primaryIP); bIP != "" {
+				return net.JoinHostPort(bIP, o.cfg.ServerPort), bIP
+			}
+		}
+	}
+	return net.JoinHostPort(primaryIP, o.cfg.ServerPort), primaryIP
+}
+
+type tcpDialAttempt struct {
+	conn net.Conn
+	err  error
+}
+
+// dialTCPHedged starts a primary TCP dial and, if it has not completed within hedgeDelay,
+// launches a parallel backup dial. Whichever succeeds first wins and the slower connection
+// is closed cleanly if it completes later.
+func dialTCPHedged(ctx context.Context, primaryAddr, backupAddr string, hedgeDelay time.Duration) (net.Conn, bool, error) {
+	if backupAddr == "" || hedgeDelay <= 0 {
+		d := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
+		c, err := d.DialContext(ctx, "tcp", primaryAddr)
+		return c, false, err
+	}
+
+	subCtx, cancel := context.WithCancel(ctx)
+	primaryCh := make(chan tcpDialAttempt, 1)
+	go func() {
+		d := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
+		c, err := d.DialContext(subCtx, "tcp", primaryAddr)
+		primaryCh <- tcpDialAttempt{conn: c, err: err}
+	}()
+
+	drainAndClose := func(ch <-chan tcpDialAttempt) {
+		go func() {
+			r := <-ch
+			if r.conn != nil {
+				_ = r.conn.Close()
+			}
+		}()
+	}
+
+	timer := time.NewTimer(hedgeDelay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		cancel()
+		drainAndClose(primaryCh)
+		return nil, false, ctx.Err()
+	case r := <-primaryCh:
+		if r.err == nil {
+			cancel()
+			return r.conn, false, nil
+		}
+		// Primary failed before hedgeDelay: immediately try backup without waiting.
+		d := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
+		bc, berr := d.DialContext(subCtx, "tcp", backupAddr)
+		cancel()
+		if berr == nil {
+			return bc, true, nil
+		}
+		return nil, false, r.err
+	case <-timer.C:
+	}
+
+	backupCh := make(chan tcpDialAttempt, 1)
+	go func() {
+		d := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
+		c, err := d.DialContext(subCtx, "tcp", backupAddr)
+		backupCh <- tcpDialAttempt{conn: c, err: err}
+	}()
+
+	var primaryErr, backupErr error
+	primaryDone, backupDone := false, false
+	for !primaryDone || !backupDone {
+		select {
+		case <-ctx.Done():
+			cancel()
+			if !primaryDone {
+				drainAndClose(primaryCh)
+			}
+			if !backupDone {
+				drainAndClose(backupCh)
+			}
+			return nil, false, ctx.Err()
+		case r := <-primaryCh:
+			primaryDone = true
+			if r.err == nil {
+				cancel()
+				if !backupDone {
+					drainAndClose(backupCh)
+				}
+				return r.conn, false, nil
+			}
+			primaryErr = r.err
+		case r := <-backupCh:
+			backupDone = true
+			if r.err == nil {
+				cancel()
+				if !primaryDone {
+					drainAndClose(primaryCh)
+				}
+				return r.conn, true, nil
+			}
+			backupErr = r.err
+		}
+	}
+
+	cancel()
+	if primaryErr != nil {
+		return nil, false, primaryErr
+	}
+	return nil, true, backupErr
+}
+
 func (o *Outbound) reportDialResult(optIP string, err error) {
 	if optIP == "" {
 		return
@@ -229,17 +355,30 @@ func (o *Outbound) dialWithOverride(ctx context.Context, network, address, overr
 }
 
 func (o *Outbound) dialTCPWithOverride(ctx context.Context, reqHeader []byte, overrideIP string) (net.Conn, error) {
-	var dialAddr, optIP string
+	var rawConn net.Conn
+	var optIP string
+	var err error
 	if overrideIP != "" {
-		dialAddr = net.JoinHostPort(overrideIP, o.cfg.ServerPort)
+		dialAddr := net.JoinHostPort(overrideIP, o.cfg.ServerPort)
+		dialer := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
+		rawConn, err = dialer.DialContext(ctx, "tcp", dialAddr)
+		if err != nil {
+			return nil, fmt.Errorf("vless tcp dial %s: %w", dialAddr, err)
+		}
 	} else {
-		dialAddr, optIP = o.resolveDialAddr(ctx)
-	}
-	dialer := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
-	rawConn, err := dialer.DialContext(ctx, "tcp", dialAddr)
-	if err != nil {
-		o.reportDialResult(optIP, err)
-		return nil, fmt.Errorf("vless tcp dial %s: %w", dialAddr, err)
+		dialAddr, primaryOptIP := o.resolveDialAddr(ctx)
+		backupAddr, backupOptIP := o.resolveBackupDialAddr(primaryOptIP)
+		var usedBackup bool
+		rawConn, usedBackup, err = dialTCPHedged(ctx, dialAddr, backupAddr, tcpHedgeDelay)
+		if usedBackup {
+			optIP = backupOptIP
+		} else {
+			optIP = primaryOptIP
+		}
+		if err != nil {
+			o.reportDialResult(primaryOptIP, err)
+			return nil, fmt.Errorf("vless tcp dial %s: %w", dialAddr, err)
+		}
 	}
 
 	conn := rawConn
@@ -303,16 +442,25 @@ func (o *Outbound) dialWSWithOverride(ctx context.Context, reqHeader []byte, ove
 	}
 
 	dialWSWithReport := func(dCtx context.Context, earlyData []byte) (*websocket.Conn, error) {
-		var dialAddr, optIP string
+		var dialAddr, optIP, backupAddr, backupOptIP string
 		if overrideIP != "" {
 			dialAddr = net.JoinHostPort(overrideIP, o.cfg.ServerPort)
 		} else {
 			dialAddr, optIP = o.resolveDialAddr(dCtx)
+			backupAddr, backupOptIP = o.resolveBackupDialAddr(optIP)
 		}
+		usedOptIP := optIP
 		dialer := &websocket.Dialer{
 			NetDialContext: func(ndCtx context.Context, network, _ string) (net.Conn, error) {
-				d := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
-				return d.DialContext(ndCtx, network, dialAddr)
+				if overrideIP != "" {
+					d := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
+					return d.DialContext(ndCtx, network, dialAddr)
+				}
+				c, usedBackup, err := dialTCPHedged(ndCtx, dialAddr, backupAddr, tcpHedgeDelay)
+				if usedBackup {
+					usedOptIP = backupOptIP
+				}
+				return c, err
 			},
 			TLSClientConfig:  tlsCfg,
 			HandshakeTimeout: defaultDialWait,
@@ -320,7 +468,7 @@ func (o *Outbound) dialWSWithOverride(ctx context.Context, reqHeader []byte, ove
 			WriteBufferSize:  32 * 1024,
 		}
 		wsConn, err := dialWebSocket(dCtx, dialer, wsURL.String(), o.cfg.Host, earlyData)
-		o.reportDialResult(optIP, err)
+		o.reportDialResult(usedOptIP, err)
 		return wsConn, err
 	}
 

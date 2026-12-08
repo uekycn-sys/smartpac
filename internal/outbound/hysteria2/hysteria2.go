@@ -120,16 +120,24 @@ func buildClientConfig(cfg *Config) (*client.Config, error) {
 		}
 	}
 
-	return &client.Config{
+	cCfg := &client.Config{
 		ConnFactory: connFactory,
 		ServerAddr:  serverAddr,
 		Auth:        cfg.Auth,
 		TLSConfig:   tlsCfg,
+		FastOpen:    cfg.FastOpen,
 		QUICConfig: client.QUICConfig{
 			MaxIdleTimeout:  30 * time.Second,
 			KeepAlivePeriod: 10 * time.Second,
 		},
-	}, nil
+	}
+	if cfg.UpBps > 0 || cfg.DownBps > 0 {
+		cCfg.BandwidthConfig = client.BandwidthConfig{
+			MaxTx: cfg.UpBps,
+			MaxRx: cfg.DownBps,
+		}
+	}
+	return cCfg, nil
 }
 
 type hyConnFactory struct {

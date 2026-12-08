@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -24,6 +25,9 @@ type Config struct {
 	Obfs         string
 	ObfsPassword string
 	HopInterval  time.Duration
+	UpBps        uint64
+	DownBps      uint64
+	FastOpen     bool
 }
 
 // ServerAddr returns the primary host:port or host:mport display string.
@@ -105,6 +109,26 @@ func ParseURI(rawURI string) (*Config, error) {
 		}
 	}
 
+	upRaw := q.Get("upmbps")
+	if strings.TrimSpace(upRaw) == "" {
+		upRaw = q.Get("up")
+	}
+	downRaw := q.Get("downmbps")
+	if strings.TrimSpace(downRaw) == "" {
+		downRaw = q.Get("down")
+	}
+	upBps := parseBandwidthBps(upRaw)
+	downBps := parseBandwidthBps(downRaw)
+
+	fastOpen := true
+	foRaw := strings.ToLower(strings.TrimSpace(q.Get("fastopen")))
+	if foRaw == "" {
+		foRaw = strings.ToLower(strings.TrimSpace(q.Get("fast_open")))
+	}
+	if foRaw == "0" || foRaw == "false" {
+		fastOpen = false
+	}
+
 	name := strings.TrimSpace(u.Fragment)
 	if name == "" {
 		name = fmt.Sprintf("hy2-%s:%s", host, port)
@@ -123,7 +147,43 @@ func ParseURI(rawURI string) (*Config, error) {
 		Obfs:         obfsType,
 		ObfsPassword: obfsPass,
 		HopInterval:  hopInterval,
+		UpBps:        upBps,
+		DownBps:      downBps,
+		FastOpen:     fastOpen,
 	}, nil
+}
+
+func parseBandwidthBps(raw string) uint64 {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return 0
+	}
+	multiplier := 1e6 / 8.0 // bare number defaults to Mbps
+	suffixes := []struct {
+		suffix string
+		mult   float64
+	}{
+		{"gbps", 1e9 / 8.0},
+		{"mbps", 1e6 / 8.0},
+		{"kbps", 1e3 / 8.0},
+		{"bps", 1.0 / 8.0},
+		{"g", 1e9 / 8.0},
+		{"m", 1e6 / 8.0},
+		{"k", 1e3 / 8.0},
+		{"b", 1.0 / 8.0},
+	}
+	for _, item := range suffixes {
+		if strings.HasSuffix(s, item.suffix) {
+			s = strings.TrimSpace(strings.TrimSuffix(s, item.suffix))
+			multiplier = item.mult
+			break
+		}
+	}
+	val, err := strconv.ParseFloat(s, 64)
+	if err != nil || val <= 0 {
+		return 0
+	}
+	return uint64(val * multiplier)
 }
 
 func parseSHA256Pin(raw string) ([]byte, error) {
