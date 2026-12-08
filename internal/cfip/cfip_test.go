@@ -485,3 +485,38 @@ func TestElitePoolPersistenceNeighborhoodAndEviction(t *testing.T) {
 	}
 	reloaded.mu.Unlock()
 }
+
+func TestComputeScorePrefersProxyTestedOverUntested(t *testing.T) {
+	testedGood := IPResult{
+		IP:              "103.21.244.108",
+		LatencyMs:       771,
+		ProxyTested:     true,
+		GoogleLatencyMs: 1890,
+		GoogleJitterMs:  1153,
+		ProxyLossRate:   0.25,
+		GeminiChecked:   true,
+		GeminiStatus:    "available",
+		GeminiSafe:      "safe",
+	}
+	untested := IPResult{
+		IP:          "103.31.4.218",
+		LatencyMs:   899,
+		ProxyTested: false,
+		GeminiSafe:  "safe",
+	}
+	testedDead := IPResult{
+		IP:            "104.24.1.1",
+		LatencyMs:     400,
+		ProxyTested:   true,
+		ProxyLossRate: 1.0,
+		GeminiSafe:    "safe",
+	}
+
+	sGood := computeScore(testedGood)
+	sUntested := computeScore(untested)
+	sDead := computeScore(testedDead)
+
+	if !(sGood < sUntested && sUntested < sDead) {
+		t.Fatalf("unexpected score ordering: testedGood=%.2f, untested=%.2f, testedDead=%.2f", sGood, sUntested, sDead)
+	}
+}

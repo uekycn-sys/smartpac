@@ -124,7 +124,7 @@ func (o Options) withDefaults() Options {
 		o.GoogleTestRounds = 4
 	}
 	if o.GoogleTestCount <= 0 {
-		o.GoogleTestCount = 12
+		o.GoogleTestCount = 20
 	}
 	if o.PoolMaxSize <= 0 {
 		o.PoolMaxSize = 64
@@ -866,7 +866,7 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 		m.scanPhase = "google"
 		m.mu.Unlock()
 
-		probeLimit := min(googleCount, len(allResults))
+		probeLimit := min(max(googleCount, topCount), len(allResults))
 		probeIndices := make([]int, 0, probeLimit+1)
 		inProbe := make(map[int]bool, probeLimit+1)
 		for i := 0; i < probeLimit; i++ {
@@ -990,7 +990,7 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 func computeScore(r IPResult) float64 {
 	if r.ProxyTested {
 		if r.ProxyLossRate >= 1.0 {
-			return 5000.0 + float64(r.LatencyMs)
+			return 20000.0 + float64(r.LatencyMs)
 		}
 		score := float64(r.GoogleLatencyMs) +
 			float64(r.GoogleJitterMs)*0.5 +
@@ -1011,7 +1011,8 @@ func computeScore(r IPResult) float64 {
 		}
 		return score
 	}
-	score := float64(r.LatencyMs) + r.LossRate*1500.0 + 300.0
+	// Keep untested IPs behind reachable proxy-tested IPs, but ahead of 100%-loss proxy IPs.
+	score := 10000.0 + float64(r.LatencyMs) + r.LossRate*1500.0
 	if r.GeminiSafe == "restricted" {
 		score += 800.0
 	}
