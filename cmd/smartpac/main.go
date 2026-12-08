@@ -181,10 +181,15 @@ func main() {
 
 	cfipMgr.SetProxyDialer(mgr.DialWithCFIP)
 
-	cfipMgr.SetOnIPChange(func(oldIP, newIP string) {
+	cfipMgr.SetOnIPChangeDetailed(func(oldIP, newIP, reason string) {
 		if info, ok := mgr.ActiveInfo(); ok && info.CFOptimized {
+			if reason == "scan" {
+				mgr.CloseIdleConnections()
+				log.Printf("[smartpac] CF optimal IP updated (%s -> %s), cleared idle connections (live streams preserved)", oldIP, newIP)
+				return
+			}
 			closed := mgr.ResetActiveConnections()
-			log.Printf("[smartpac] CF optimal IP updated (%s -> %s), closed %d active connections", oldIP, newIP, closed)
+			log.Printf("[smartpac] CF optimal IP updated (%s -> %s, reason=%s), closed %d active connections", oldIP, newIP, reason, closed)
 		}
 	})
 

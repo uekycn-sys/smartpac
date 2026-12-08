@@ -113,6 +113,7 @@ type Service struct {
 	pacOpts      PACOptions
 
 	mu                  sync.Mutex
+	saveMu              sync.Mutex
 	store               *Store
 	probeQueue          []probeJob
 	queuedSet           map[string]struct{}
@@ -296,8 +297,11 @@ func (s *Service) Close() error {
 		s.saveTimer.Stop()
 		s.saveTimer = nil
 	}
-	_ = s.saveStoreSyncLocked()
+	data, err := s.marshalStoreLocked()
 	s.mu.Unlock()
+	if err == nil {
+		_ = s.writeStoreBytes(data)
+	}
 
 	s.proxyHandlr.Close()
 	return s.mixedSrv.Close()
@@ -907,21 +911,41 @@ func (s *Service) RebuildPACNow() (string, error) {
 		return "", err
 	}
 	s.store.PACUpdatedAt = strPtr(time.Now().UTC().Format(time.RFC3339))
-	err := s.saveStoreSyncLocked()
+	data, err := s.marshalStoreLocked()
 	s.mu.Unlock()
-	return pacText, err
+	if err != nil {
+		return pacText, err
+	}
+	return pacText, s.writeStoreBytes(data)
+}
+
+func (s *Service) marshalStoreLocked() ([]byte, error) {
+	data, err := json.MarshalIndent(s.store, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	data = append(data, '\n')
+	return data, nil
+}
+
+func (s *Service) writeStoreBytes(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	return AtomicWriteFile(s.cfg.DataFile, data)
 }
 
 func (s *Service) saveStoreSyncLocked() error {
 	if s.stopped {
 		return nil
 	}
-	data, err := json.MarshalIndent(s.store, "", "  ")
+	data, err := s.marshalStoreLocked()
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	return AtomicWriteFile(s.cfg.DataFile, data)
+	return s.writeStoreBytes(data)
 }
 
 func (s *Service) scheduleStoreSaveLocked() {
@@ -931,8 +955,15 @@ func (s *Service) scheduleStoreSaveLocked() {
 	s.saveTimer = time.AfterFunc(storeSaveDebounce, func() {
 		s.mu.Lock()
 		s.saveTimer = nil
-		_ = s.saveStoreSyncLocked()
+		if s.stopped {
+			s.mu.Unlock()
+			return
+		}
+		data, err := s.marshalStoreLocked()
 		s.mu.Unlock()
+		if err == nil {
+			_ = s.writeStoreBytes(data)
+		}
 	})
 }
 
@@ -1067,7 +1098,7 @@ func (s *Service) processProbeJob(job probeJob) {
 		LastChecked:  strPtr(nowISO),
 	}
 	s.pruneStoreLocked()
-	_ = s.saveStoreSyncLocked()
+	s.scheduleStoreSaveLocked()
 	if !keepLocked && nextPending != nil && *nextPending != "" {
 		delay := s.pendingConfirmDelay
 		if delay <= 0 {

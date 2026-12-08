@@ -434,7 +434,7 @@ func TestElitePoolPersistenceNeighborhoodAndEviction(t *testing.T) {
 	m.updatePoolLocked([]IPResult{
 		{IP: "172.64.10.5", CIDR: "172.64.0.0/13", Colo: "NRT", CountryCode: "JP", LatencyMs: 60, Score: 100},
 		{IP: "162.158.20.8", CIDR: "162.158.0.0/16", Colo: "FRA", CountryCode: "DE", LatencyMs: 120, Score: 150},
-	}, map[string]bool{"172.64.10.5": true, "162.158.20.8": true}, now)
+	}, map[string]bool{"172.64.10.5": true, "162.158.20.8": true}, now, false)
 	_ = m.saveCacheLocked()
 	m.mu.Unlock()
 
@@ -474,12 +474,12 @@ func TestElitePoolPersistenceNeighborhoodAndEviction(t *testing.T) {
 	// Verify gradual eviction after 3 consecutive failures.
 	reloaded.mu.Lock()
 	for i := 0; i < 2; i++ {
-		reloaded.updatePoolLocked(nil, map[string]bool{"162.158.20.8": true}, now)
+		reloaded.updatePoolLocked(nil, map[string]bool{"162.158.20.8": true}, now, false)
 		if _, ok := reloaded.pool["162.158.20.8"]; !ok {
 			t.Fatalf("evicted 162.158.20.8 too early at fail %d", i+1)
 		}
 	}
-	reloaded.updatePoolLocked(nil, map[string]bool{"162.158.20.8": true}, now)
+	reloaded.updatePoolLocked(nil, map[string]bool{"162.158.20.8": true}, now, false)
 	if _, ok := reloaded.pool["162.158.20.8"]; ok {
 		t.Fatalf("expected 162.158.20.8 to be evicted after 3 consecutive failures")
 	}
@@ -518,5 +518,154 @@ func TestComputeScorePrefersProxyTestedOverUntested(t *testing.T) {
 
 	if !(sGood < sUntested && sUntested < sDead) {
 		t.Fatalf("unexpected score ordering: testedGood=%.2f, untested=%.2f, testedDead=%.2f", sGood, sUntested, sDead)
+	}
+}
+
+func TestProxyScanAllTopCandidatesTested(t *testing.T) {
+	// Edge server serving different Colos by client IP / request (or returning FRA/SIN/LAX based on round-robin).
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edgeSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/cdn-cgi/trace" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("fl=1f1\ncolo=FRA\n"))
+	}))
+	edgeSrv.Listener = ln
+	edgeSrv.StartTLS()
+	defer edgeSrv.Close()
+	_, edgePort, _ := net.SplitHostPort(ln.Addr().String())
+
+	proxyTargetSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/generate_204" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.URL.Path == "/app" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`["",2,1,200,"DEU",null]`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer proxyTargetSrv.Close()
+	targetU, _ := url.Parse(proxyTargetSrv.URL)
+
+	// 4 loopback IPs with TopCount=3, GoogleTestCount=3: Stage 3 probes 3 diverse IPs,
+	// leaving 127.0.0.4 untested; final Candidates (TopCount=3) must all have ProxyTested=true,
+	// and m.pool must not contain the untested IP.
+	cidrs := []string{"127.0.0.1/32", "127.0.0.2/32", "127.0.0.3/32", "127.0.0.4/32"}
+	m := NewManager(Options{
+		Enabled:          true,
+		SampleCount:      4,
+		Concurrency:      4,
+		Timeout:          2 * time.Second,
+		TopCount:         3,
+		GoogleTestRounds: 2,
+		GoogleTestCount:  3,
+		CacheFile:        filepath.Join(t.TempDir(), "cf.json"),
+		TestHost:         "example.com",
+		CustomCIDRs:      cidrs,
+	})
+	m.cidrs = parseCIDRList(cidrs)
+	m.scanCIDRs = m.cidrs
+	m.probePort = edgePort
+	m.insecureSkipVerify = true
+	m.googleTestURL = proxyTargetSrv.URL + "/generate_204"
+	m.geminiTestURL = proxyTargetSrv.URL + "/app"
+	m.googleRoundDelay = 1 * time.Millisecond
+	m.candidates = []IPResult{
+		{IP: "127.0.0.1"},
+		{IP: "127.0.0.2"},
+		{IP: "127.0.0.3"},
+		{IP: "127.0.0.4"},
+	}
+
+	m.SetProxyDialer(func(ctx context.Context, cfIP, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, targetU.Host)
+	})
+
+	m.runScan(context.Background(), false)
+
+	snap := m.Snapshot()
+	if len(snap.Candidates) != 3 {
+		t.Fatalf("Candidates len = %d, want 3", len(snap.Candidates))
+	}
+	for _, c := range snap.Candidates {
+		if !c.ProxyTested {
+			t.Fatalf("expected all TopCount candidates to be ProxyTested, found untested IP %s", c.IP)
+		}
+	}
+	m.mu.RLock()
+	for ip, entry := range m.pool {
+		if !entry.ProxyTested {
+			m.mu.RUnlock()
+			t.Fatalf("pool should not contain untested IP %s", ip)
+		}
+	}
+	m.mu.RUnlock()
+}
+
+func TestReportFailureNoPingPong(t *testing.T) {
+	m := NewManager(Options{
+		Enabled:   true,
+		CacheFile: filepath.Join(t.TempDir(), "cf.json"),
+	})
+	m.mu.Lock()
+	m.candidates = []IPResult{
+		{IP: "104.16.1.1", GeminiSafe: "safe"},
+		{IP: "104.16.1.2", GeminiSafe: "safe"},
+		{IP: "104.16.1.3", GeminiSafe: "safe"},
+	}
+	m.currentIP = "104.16.1.1"
+	m.mu.Unlock()
+
+	for i := 0; i < 3; i++ {
+		m.ReportFailure("104.16.1.1")
+	}
+	if got := m.CurrentIP(); got != "104.16.1.2" {
+		t.Fatalf("after IP1 failed 3x, CurrentIP = %q, want 104.16.1.2", got)
+	}
+
+	for i := 0; i < 3; i++ {
+		m.ReportFailure("104.16.1.2")
+	}
+	if got := m.CurrentIP(); got != "104.16.1.3" {
+		t.Fatalf("after IP2 failed 3x, CurrentIP = %q, want 104.16.1.3 (must not ping-pong to 104.16.1.1)", got)
+	}
+}
+
+func TestPickBestAutoIPStickiness(t *testing.T) {
+	results := []IPResult{
+		{IP: "104.16.1.1", ProxyTested: true, ProxyLossRate: 0, GeminiSafe: "safe", Score: 1000},
+		{IP: "104.16.1.2", ProxyTested: true, ProxyLossRate: 0, GeminiSafe: "safe", Score: 1100},
+	}
+	// <15% improvement (1100 -> 1000 is ~9.1%): should stick with 104.16.1.2.
+	if ip, unhealthy := pickBestAutoIPWithStickiness(results, "104.16.1.2"); ip != "104.16.1.2" || unhealthy {
+		t.Fatalf("expected stickiness to keep 104.16.1.2, got (%q, unhealthy=%v)", ip, unhealthy)
+	}
+
+	// >=15% and >=100 score improvement (1300 -> 1000): should switch to 104.16.1.1 with unhealthy=false.
+	results[1].Score = 1300
+	if ip, unhealthy := pickBestAutoIPWithStickiness(results, "104.16.1.2"); ip != "104.16.1.1" || unhealthy {
+		t.Fatalf("expected switch to 104.16.1.1 with unhealthy=false, got (%q, unhealthy=%v)", ip, unhealthy)
+	}
+
+	// High proxy loss on currentIP -> immediate switch with unhealthy=true.
+	results[1].Score = 1050
+	results[1].ProxyLossRate = 0.5
+	if ip, unhealthy := pickBestAutoIPWithStickiness(results, "104.16.1.2"); ip != "104.16.1.1" || !unhealthy {
+		t.Fatalf("expected immediate switch on high loss, got (%q, unhealthy=%v)", ip, unhealthy)
+	}
+
+	// Restricted currentIP -> immediate switch with unhealthy=true.
+	results[1].ProxyLossRate = 0
+	results[1].GeminiSafe = "restricted"
+	if ip, unhealthy := pickBestAutoIPWithStickiness(results, "104.16.1.2"); ip != "104.16.1.1" || !unhealthy {
+		t.Fatalf("expected immediate switch on restricted IP, got (%q, unhealthy=%v)", ip, unhealthy)
 	}
 }

@@ -280,10 +280,12 @@ type Manager struct {
 	lastError      string
 	testedCount    int
 	candidates     []IPResult
-	pool           map[string]*PoolEntry
-	failCounts     map[string]int
-	onIPChange     func(oldIP, newIP string)
-	proxyDialer    func(ctx context.Context, cfIP, network, address string) (net.Conn, error)
+	pool               map[string]*PoolEntry
+	failCounts         map[string]int
+	failedUntil        map[string]time.Time
+	onIPChange         func(oldIP, newIP string)
+	onIPChangeDetailed func(oldIP, newIP, reason string)
+	proxyDialer        func(ctx context.Context, cfIP, network, address string) (net.Conn, error)
 	optsChangedCh  chan struct{}
 
 	// test hooks (zero values in production)
@@ -306,6 +308,7 @@ func NewManager(opts Options) *Manager {
 		scanCIDRs:        scanCIDRs,
 		pool:             make(map[string]*PoolEntry),
 		failCounts:       make(map[string]int),
+		failedUntil:      make(map[string]time.Time),
 		optsChangedCh:    make(chan struct{}, 1),
 		probePort:        "443",
 		googleTestURL:    defaultGoogleProbeURL,
@@ -445,6 +448,26 @@ func (m *Manager) SetOnIPChange(fn func(oldIP, newIP string)) {
 	m.onIPChange = fn
 }
 
+// SetOnIPChangeDetailed registers a callback invoked with the change reason
+// ("manual", "failover", "scan", "scan_unhealthy") when the active optimal IP changes.
+func (m *Manager) SetOnIPChangeDetailed(fn func(oldIP, newIP, reason string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onIPChangeDetailed = fn
+}
+
+func (m *Manager) emitIPChange(oldIP, newIP, reason string, cb func(string, string), cbDetailed func(string, string, string)) {
+	if oldIP == newIP {
+		return
+	}
+	if cb != nil {
+		go cb(oldIP, newIP)
+	}
+	if cbDetailed != nil {
+		go cbDetailed(oldIP, newIP, reason)
+	}
+}
+
 // SetProxyDialer registers a dialer used to benchmark candidate IPs through the real proxy tunnel.
 func (m *Manager) SetProxyDialer(fn func(ctx context.Context, cfIP, network, address string) (net.Conn, error)) {
 	m.mu.Lock()
@@ -581,25 +604,26 @@ func (m *Manager) SelectIP(ip string) error {
 		m.manualOverride = true
 		m.currentIP = trimmed
 		m.failCounts[trimmed] = 0
+		delete(m.failedUntil, trimmed)
 	}
 	newIP := m.currentIP
 	cb := m.onIPChange
+	cbDetailed := m.onIPChangeDetailed
 	_ = m.saveCacheLocked()
 	m.mu.Unlock()
 
-	if oldIP != newIP && cb != nil {
-		go cb(oldIP, newIP)
-	}
+	m.emitIPChange(oldIP, newIP, "manual", cb, cbDetailed)
 	return nil
 }
 
-// ReportSuccess resets the consecutive failure counter for ip.
+// ReportSuccess resets the consecutive failure counter and cooldown for ip.
 func (m *Manager) ReportSuccess(ip string) {
 	if ip == "" {
 		return
 	}
 	m.mu.Lock()
 	delete(m.failCounts, ip)
+	delete(m.failedUntil, ip)
 	m.mu.Unlock()
 }
 
@@ -611,6 +635,7 @@ func (m *Manager) ReportFailure(ip string) {
 
 	var oldIP, newIP string
 	var cb func(string, string)
+	var cbDetailed func(string, string, string)
 	triggerRescan := false
 
 	m.mu.Lock()
@@ -618,10 +643,12 @@ func (m *Manager) ReportFailure(ip string) {
 		m.mu.Unlock()
 		return
 	}
+	now := time.Now()
 	m.failCounts[ip]++
 	if ip == m.currentIP && m.failCounts[ip] >= 3 {
 		oldIP = m.currentIP
 		m.failCounts[ip] = 0
+		m.failedUntil[oldIP] = now.Add(5 * time.Minute)
 		m.manualOverride = false
 		if entry, ok := m.pool[oldIP]; ok {
 			entry.ConsecutiveFails++
@@ -631,26 +658,51 @@ func (m *Manager) ReportFailure(ip string) {
 			}
 		}
 
-		// Rotate to the best remaining candidate IP (prefer non-restricted).
+		isCooledDown := func(candIP string) bool {
+			until, ok := m.failedUntil[candIP]
+			return !ok || !now.Before(until)
+		}
+
+		// Rotate to the best remaining candidate IP:
+		// 1) non-restricted & not cooled down
+		// 2) any non-cooled-down candidate
+		// 3) if all candidates are cooled down, trigger rescan and pick earliest cooldown expiry
 		nextIP := ""
 		for _, cand := range m.candidates {
-			if cand.IP != oldIP && cand.GeminiSafe != "restricted" {
+			if cand.IP != oldIP && cand.GeminiSafe != "restricted" && isCooledDown(cand.IP) {
 				nextIP = cand.IP
 				break
 			}
 		}
 		if nextIP == "" {
 			for _, cand := range m.candidates {
-				if cand.IP != oldIP {
+				if cand.IP != oldIP && isCooledDown(cand.IP) {
 					nextIP = cand.IP
 					break
 				}
+			}
+		}
+		if nextIP == "" {
+			var earliest time.Time
+			for _, cand := range m.candidates {
+				if cand.IP == oldIP {
+					continue
+				}
+				until := m.failedUntil[cand.IP]
+				if nextIP == "" || until.Before(earliest) {
+					nextIP = cand.IP
+					earliest = until
+				}
+			}
+			if len(m.candidates) > 0 {
+				triggerRescan = true
 			}
 		}
 		if nextIP != "" {
 			m.currentIP = nextIP
 			newIP = nextIP
 			cb = m.onIPChange
+			cbDetailed = m.onIPChangeDetailed
 			_ = m.saveCacheLocked()
 		} else {
 			triggerRescan = true
@@ -660,9 +712,7 @@ func (m *Manager) ReportFailure(ip string) {
 
 	if newIP != "" && newIP != oldIP {
 		log.Printf("[cfip] rotated optimal IP after failures: %s -> %s", oldIP, newIP)
-		if cb != nil {
-			go cb(oldIP, newIP)
-		}
+		m.emitIPChange(oldIP, newIP, "failover", cb, cbDetailed)
 	}
 	if triggerRescan {
 		m.TriggerScan()
@@ -753,7 +803,7 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 			for _, ip := range samples {
 				testedSet[ip] = true
 			}
-			m.updatePoolLocked(nil, testedSet, now)
+			m.updatePoolLocked(nil, testedSet, now, false)
 		}
 		m.mu.Unlock()
 		return
@@ -860,26 +910,37 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 		return allResults[i].IP < allResults[j].IP
 	})
 
-	// Stage 3: Multi-round real proxy Google speed test + Gemini region check on top candidates.
+	// Enrich Stage 2 results before Stage 3 so diversity selection has CIDR, Colo, CountryCode, and GeminiSafe.
+	m.mu.RLock()
+	for i := range allResults {
+		m.enrichResultLocked(&allResults[i])
+	}
+	m.mu.RUnlock()
+
+	// Stage 3: Multi-round real proxy Google speed test + Gemini region check on diverse top candidates.
 	if proxyDialer != nil && len(allResults) > 0 {
 		m.mu.Lock()
 		m.scanPhase = "google"
 		m.mu.Unlock()
 
 		probeLimit := min(max(googleCount, topCount), len(allResults))
+		diverseForProbe := selectDiverseResults(allResults, probeLimit, max(3, probeLimit/3))
+		indexByIP := make(map[string]int, len(allResults))
+		for i, r := range allResults {
+			indexByIP[r.IP] = i
+		}
 		probeIndices := make([]int, 0, probeLimit+1)
 		inProbe := make(map[int]bool, probeLimit+1)
-		for i := 0; i < probeLimit; i++ {
-			probeIndices = append(probeIndices, i)
-			inProbe[i] = true
+		for _, r := range diverseForProbe {
+			if idx, ok := indexByIP[r.IP]; ok && !inProbe[idx] {
+				probeIndices = append(probeIndices, idx)
+				inProbe[idx] = true
+			}
 		}
 		if currentIP != "" {
-			for i := probeLimit; i < len(allResults); i++ {
-				if allResults[i].IP == currentIP && !inProbe[i] {
-					probeIndices = append(probeIndices, i)
-					inProbe[i] = true
-					break
-				}
+			if idx, ok := indexByIP[currentIP]; ok && !inProbe[idx] {
+				probeIndices = append(probeIndices, idx)
+				inProbe[idx] = true
 			}
 		}
 
@@ -932,7 +993,35 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 
 	sortResultsByScore(allResults)
 
-	finalResults := selectDiverseResults(allResults, topCount, max(3, topCount/3))
+	var finalResults []IPResult
+	if proxyDialer != nil {
+		var proxyReachable, others []IPResult
+		for _, r := range allResults {
+			if r.ProxyTested && r.ProxyLossRate < 1.0 {
+				proxyReachable = append(proxyReachable, r)
+			} else {
+				others = append(others, r)
+			}
+		}
+		finalResults = selectDiverseResults(proxyReachable, topCount, max(3, topCount/3))
+		if len(finalResults) < topCount && len(others) > 0 {
+			needed := topCount - len(finalResults)
+			backfill := selectDiverseResults(others, needed, max(3, needed/3))
+			selectedIPs := make(map[string]bool, len(finalResults)+len(backfill))
+			for _, r := range finalResults {
+				selectedIPs[r.IP] = true
+			}
+			for _, r := range backfill {
+				if !selectedIPs[r.IP] {
+					finalResults = append(finalResults, r)
+					selectedIPs[r.IP] = true
+				}
+			}
+		}
+		sortResultsByScore(finalResults)
+	} else {
+		finalResults = selectDiverseResults(allResults, topCount, max(3, topCount/3))
+	}
 
 	stage1OK := make(map[string]bool, len(stage1))
 	for _, r := range stage1 {
@@ -945,7 +1034,18 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 
 	m.mu.Lock()
 	oldIP := m.currentIP
-	m.updatePoolLocked(allResults, testedSet, now)
+	nowWall := time.Now()
+	for ip, until := range m.failedUntil {
+		if !nowWall.Before(until) {
+			delete(m.failedUntil, ip)
+		}
+	}
+	for _, r := range allResults {
+		if r.ProxyTested && r.ProxyLossRate < 1.0 {
+			delete(m.failedUntil, r.IP)
+		}
+	}
+	m.updatePoolLocked(allResults, testedSet, now, proxyDialer != nil)
 	for i := range finalResults {
 		if _, ok := m.pool[finalResults[i].IP]; ok {
 			finalResults[i].FromPool = true
@@ -958,16 +1058,22 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 	m.scanning = false
 	m.scanPhase = ""
 
+	changeReason := "scan"
 	if len(finalResults) > 0 {
 		if m.manualOverride && m.currentIP != "" && stage1OK[m.currentIP] {
 			// Keep healthy manually pinned IP
 		} else {
 			m.manualOverride = false
-			m.currentIP = pickBestAutoIP(finalResults)
+			nextIP, currentUnhealthy := pickBestAutoIPWithStickiness(finalResults, m.currentIP)
+			m.currentIP = nextIP
+			if currentUnhealthy {
+				changeReason = "scan_unhealthy"
+			}
 		}
 	}
 	newIP := m.currentIP
 	cb := m.onIPChange
+	cbDetailed := m.onIPChangeDetailed
 	_ = m.saveCacheLocked()
 	m.mu.Unlock()
 
@@ -982,8 +1088,8 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 		log.Printf("[cfip] scan complete (%d/%d reachable, pool=%d): selected=%s (edge=%dms, google=%dms±%dms, gemini=%s/%s, colo=%s)",
 			len(stage1), len(samples), len(m.pool), best.IP, best.LatencyMs, best.GoogleLatencyMs, best.GoogleJitterMs, best.GeminiStatus, best.GeminiRegion, best.Colo)
 	}
-	if oldIP != newIP && newIP != "" && cb != nil {
-		go cb(oldIP, newIP)
+	if newIP != "" {
+		m.emitIPChange(oldIP, newIP, changeReason, cb, cbDetailed)
 	}
 }
 
@@ -1179,16 +1285,61 @@ func pickBestAutoIP(results []IPResult) string {
 	return best.IP
 }
 
-func (m *Manager) updatePoolLocked(results []IPResult, testedSet map[string]bool, now time.Time) {
+func pickBestAutoIPWithStickiness(results []IPResult, currentIP string) (ip string, currentUnhealthy bool) {
+	bestIP := pickBestAutoIP(results)
+	if bestIP == "" {
+		return "", false
+	}
+	if currentIP == "" {
+		return bestIP, true
+	}
+
+	var cur, best *IPResult
+	for i := range results {
+		if results[i].IP == currentIP {
+			cur = &results[i]
+		}
+		if results[i].IP == bestIP {
+			best = &results[i]
+		}
+	}
+	if cur == nil {
+		return bestIP, true
+	}
+	if (cur.ProxyTested && cur.ProxyLossRate >= 0.25) || cur.GeminiSafe == "restricted" {
+		return bestIP, true
+	}
+	if best != nil && best.IP != cur.IP && best.Score < cur.Score*0.85 && (cur.Score-best.Score) >= 100.0 {
+		return bestIP, false
+	}
+	return currentIP, false
+}
+
+func (m *Manager) updatePoolLocked(results []IPResult, testedSet map[string]bool, now time.Time, proxyProbeEnabled bool) {
 	if m.pool == nil {
 		m.pool = make(map[string]*PoolEntry)
 	}
 	nowISO := now.Format(time.RFC3339)
 	const ewmaAlpha = 0.6
 
+	hasProxyReachable := false
+	if proxyProbeEnabled {
+		for _, r := range results {
+			if r.ProxyTested && r.ProxyLossRate < 1.0 {
+				hasProxyReachable = true
+				break
+			}
+		}
+	}
+
 	healthySeen := make(map[string]bool, len(results))
 	for _, r := range results {
-		healthy := r.LossRate < 1.0 && (!r.ProxyTested || r.ProxyLossRate < 1.0)
+		var healthy bool
+		if hasProxyReachable {
+			healthy = r.LossRate < 1.0 && r.ProxyTested && r.ProxyLossRate < 1.0
+		} else {
+			healthy = r.LossRate < 1.0 && (!r.ProxyTested || r.ProxyLossRate < 1.0)
+		}
 		if !healthy {
 			continue
 		}

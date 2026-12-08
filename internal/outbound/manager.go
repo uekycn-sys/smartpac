@@ -241,6 +241,19 @@ func (m *Manager) RegisterConnResetter(fn func()) {
 	m.connMu.Unlock()
 }
 
+// CloseIdleConnections invokes registered resetters (e.g. closing idle HTTP transport pools)
+// without closing live active connections.
+func (m *Manager) CloseIdleConnections() {
+	m.connMu.Lock()
+	resetters := make([]func(), len(m.connResetters))
+	copy(resetters, m.connResetters)
+	m.connMu.Unlock()
+
+	for _, fn := range resetters {
+		fn()
+	}
+}
+
 // ResetActiveConnections closes all tracked active outbound connections and notifies registered resetters.
 func (m *Manager) ResetActiveConnections() int {
 	m.connMu.Lock()

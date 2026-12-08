@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -340,5 +341,58 @@ func TestVlessDialContextWithIPNoGlobalReport(t *testing.T) {
 	if mr.success.Load() != 0 || mr.failure.Load() != 0 {
 		t.Fatalf("expected DialContextWithIP not to mutate global resolver counters, got success=%d failure=%d",
 			mr.success.Load(), mr.failure.Load())
+	}
+}
+
+func TestVlessTLSSessionCacheAndConcurrentClose(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	wsPath := url.QueryEscape("/vl/test?ed=2560")
+	uri := "vless://11111111-2222-3333-4444-555555555555@" + u.Hostname() + ":" + u.Port() +
+		"?encryption=none&security=tls&type=ws&host=example.com&sni=example.com&allowInsecure=1&path=" + wsPath + "#mock"
+
+	ob, err := New(uri)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	if ob.tlsSessionCache == nil {
+		t.Fatalf("expected tlsSessionCache to be initialized")
+	}
+
+	for i := 0; i < 10; i++ {
+		conn, err := ob.DialContext(context.Background(), "tcp", "example.com:80")
+		if err != nil {
+			t.Fatalf("DialContext failed: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_, _ = conn.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+		}()
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 64)
+			_, _ = conn.Read(buf)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = conn.Close()
+		}()
+		wg.Wait()
 	}
 }

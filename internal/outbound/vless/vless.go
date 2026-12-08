@@ -65,7 +65,8 @@ func getCFIPResolver() CFIPResolver {
 
 // Outbound implements VLESS v0 client transport (WebSocket + TLS + Early Data, and TCP).
 type Outbound struct {
-	cfg *Config
+	cfg             *Config
+	tlsSessionCache tls.ClientSessionCache
 
 	cfMu       sync.Mutex
 	cfChecked  bool
@@ -79,7 +80,10 @@ func New(rawURI string) (*Outbound, error) {
 	if err != nil {
 		return nil, err
 	}
-	ob := &Outbound{cfg: cfg}
+	ob := &Outbound{
+		cfg:             cfg,
+		tlsSessionCache: tls.NewLRUClientSessionCache(64),
+	}
 	if r := getCFIPResolver(); r != nil && cfg.Type == "ws" && cfg.Security == "tls" && cfg.CFOptimize == "auto" {
 		ob.cfChecking = true
 		go func() {
@@ -240,10 +244,15 @@ func (o *Outbound) dialTCPWithOverride(ctx context.Context, reqHeader []byte, ov
 
 	conn := rawConn
 	if o.cfg.Security == "tls" {
+		var sessionCache tls.ClientSessionCache
+		if overrideIP == "" {
+			sessionCache = o.tlsSessionCache
+		}
 		tlsConn := tls.Client(rawConn, &tls.Config{
 			ServerName:         o.cfg.SNI,
 			InsecureSkipVerify: o.cfg.Insecure,
 			NextProtos:         o.cfg.ALPN,
+			ClientSessionCache: sessionCache,
 		})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = rawConn.Close()
@@ -281,10 +290,15 @@ func (o *Outbound) dialWSWithOverride(ctx context.Context, reqHeader []byte, ove
 
 	var tlsCfg *tls.Config
 	if o.cfg.Security == "tls" {
+		var sessionCache tls.ClientSessionCache
+		if overrideIP == "" {
+			sessionCache = o.tlsSessionCache
+		}
 		tlsCfg = &tls.Config{
 			ServerName:         o.cfg.SNI,
 			InsecureSkipVerify: o.cfg.Insecure,
 			NextProtos:         o.cfg.ALPN,
+			ClientSessionCache: sessionCache,
 		}
 	}
 
@@ -530,6 +544,8 @@ func (c *vlessWSConn) Write(p []byte) (int, error) {
 	c.dialMu.Lock()
 	alreadyDialed := c.dialed
 	closed := c.closed
+	dialErr := c.dialErr
+	ws := c.ws
 	c.dialMu.Unlock()
 	if closed {
 		return 0, net.ErrClosed
@@ -542,22 +558,32 @@ func (c *vlessWSConn) Write(p []byte) (int, error) {
 			return 0, err
 		}
 		toSend = rest
+		c.dialMu.Lock()
+		closed = c.closed
+		ws = c.ws
+		c.dialMu.Unlock()
+		if closed || ws == nil {
+			return 0, net.ErrClosed
+		}
 	} else {
-		if c.dialErr != nil {
-			return 0, c.dialErr
+		if dialErr != nil {
+			return 0, dialErr
+		}
+		if ws == nil {
+			return 0, net.ErrClosed
 		}
 		toSend = p
 	}
 
 	if len(toSend) > 0 {
-		if err := c.ws.WriteMessage(websocket.BinaryMessage, toSend); err != nil {
+		if err := ws.WriteMessage(websocket.BinaryMessage, toSend); err != nil {
 			return 0, err
 		}
 	}
 	return len(p), nil
 }
 
-func (c *vlessWSConn) waitDialedForRead() error {
+func (c *vlessWSConn) waitDialedForRead() (*websocket.Conn, error) {
 	// Wait briefly for Write() to initiate the 0-RTT dial so client-speaks-first protocols
 	// (TLS, HTTP) include their initial payload in Sec-WebSocket-Protocol.
 	// If no Write arrives within 100ms (server-speaks-first, e.g. SSH/SMTP), dial with VLESS header only.
@@ -566,28 +592,41 @@ func (c *vlessWSConn) waitDialedForRead() error {
 	case <-time.After(100 * time.Millisecond):
 		rest, err := c.ensureDialedWithPayload(nil)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if len(rest) > 0 {
+			c.dialMu.Lock()
+			ws := c.ws
+			closed := c.closed
+			c.dialMu.Unlock()
+			if closed || ws == nil {
+				return nil, net.ErrClosed
+			}
 			c.writeMu.Lock()
-			werr := c.ws.WriteMessage(websocket.BinaryMessage, rest)
+			werr := ws.WriteMessage(websocket.BinaryMessage, rest)
 			c.writeMu.Unlock()
 			if werr != nil {
-				return werr
+				return nil, werr
 			}
 		}
 	}
-	if c.dialErr != nil {
-		return c.dialErr
+	c.dialMu.Lock()
+	dialErr := c.dialErr
+	ws := c.ws
+	closed := c.closed
+	c.dialMu.Unlock()
+	if dialErr != nil {
+		return nil, dialErr
 	}
-	if c.ws == nil {
-		return net.ErrClosed
+	if closed || ws == nil {
+		return nil, net.ErrClosed
 	}
-	return nil
+	return ws, nil
 }
 
 func (c *vlessWSConn) Read(p []byte) (int, error) {
-	if err := c.waitDialedForRead(); err != nil {
+	ws, err := c.waitDialedForRead()
+	if err != nil {
 		return 0, err
 	}
 
@@ -596,7 +635,7 @@ func (c *vlessWSConn) Read(p []byte) (int, error) {
 
 	for {
 		if c.reader == nil {
-			msgType, r, err := c.ws.NextReader()
+			msgType, r, err := ws.NextReader()
 			if err != nil {
 				var closeErr *websocket.CloseError
 				if errors.As(err, &closeErr) {
@@ -658,22 +697,28 @@ func (c *vlessWSConn) Close() error {
 	c.dialMu.Unlock()
 
 	if ws != nil {
-		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(100*time.Millisecond))
 		return ws.Close()
 	}
 	return nil
 }
 
 func (c *vlessWSConn) LocalAddr() net.Addr {
-	if c.ws != nil {
-		return c.ws.LocalAddr()
+	c.dialMu.Lock()
+	ws := c.ws
+	c.dialMu.Unlock()
+	if ws != nil {
+		return ws.LocalAddr()
 	}
 	return &net.TCPAddr{}
 }
 
 func (c *vlessWSConn) RemoteAddr() net.Addr {
-	if c.ws != nil {
-		return c.ws.RemoteAddr()
+	c.dialMu.Lock()
+	ws := c.ws
+	c.dialMu.Unlock()
+	if ws != nil {
+		return ws.RemoteAddr()
 	}
 	return &net.TCPAddr{}
 }
