@@ -1023,6 +1023,74 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 		finalResults = selectDiverseResults(allResults, topCount, max(3, topCount/3))
 	}
 
+	// Stage 4: any displayed candidate that was never proxy-tested (backfill or
+	// pool entries outside the diverse probe set) gets a real proxy probe too.
+	if proxyDialer != nil {
+		var pending []int
+		for i := range finalResults {
+			if !finalResults[i].ProxyTested {
+				pending = append(pending, i)
+			}
+		}
+		if len(pending) > 0 && ctx.Err() == nil {
+			m.mu.Lock()
+			m.scanPhase = "google"
+			m.mu.Unlock()
+
+			jobs := make(chan int, len(pending))
+			for _, i := range pending {
+				jobs <- i
+			}
+			close(jobs)
+			var wg sync.WaitGroup
+			workers := min(3, len(pending))
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					for i := range jobs {
+						if ctx.Err() != nil {
+							return
+						}
+						ip := finalResults[i].IP
+						dialFn := func(dCtx context.Context, network, address string) (net.Conn, error) {
+							return proxyDialer(dCtx, ip, network, address)
+						}
+						med, jit, pLoss, okCnt := probeGoogleMultiRound(
+							ctx, dialFn, googleURL, googleRounds, 5*time.Second, roundDelay, insecureSkip,
+						)
+						finalResults[i].ProxyTested = true
+						finalResults[i].GoogleLatencyMs = med
+						finalResults[i].GoogleJitterMs = jit
+						finalResults[i].ProxyLossRate = pLoss
+						if okCnt > 0 {
+							gem := checkGemini(ctx, dialFn, geminiURL, insecureSkip)
+							finalResults[i].GeminiChecked = true
+							finalResults[i].GeminiStatus = gem.Status
+							finalResults[i].GeminiRegion = gem.Region
+						}
+					}
+				}()
+			}
+			wg.Wait()
+
+			byIP := make(map[string]int, len(allResults))
+			for i, r := range allResults {
+				byIP[r.IP] = i
+			}
+			m.mu.RLock()
+			for i := range finalResults {
+				m.enrichResultLocked(&finalResults[i])
+				finalResults[i].Score = computeScore(finalResults[i])
+				if j, ok := byIP[finalResults[i].IP]; ok {
+					allResults[j] = finalResults[i]
+				}
+			}
+			m.mu.RUnlock()
+			sortResultsByScore(finalResults)
+		}
+	}
+
 	stage1OK := make(map[string]bool, len(stage1))
 	for _, r := range stage1 {
 		stage1OK[r.IP] = true
