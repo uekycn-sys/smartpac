@@ -179,6 +179,8 @@ func main() {
 	}
 	defer mgr.Close()
 
+	cfipMgr.SetProxyDialer(mgr.DialWithCFIP)
+
 	cfipMgr.SetOnIPChange(func(oldIP, newIP string) {
 		if info, ok := mgr.ActiveInfo(); ok && info.CFOptimized {
 			closed := mgr.ResetActiveConnections()

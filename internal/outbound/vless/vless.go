@@ -200,6 +200,16 @@ func (o *Outbound) reportDialResult(optIP string, err error) {
 
 // DialContext opens a VLESS tunnel to the destination address (host:port).
 func (o *Outbound) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return o.dialWithOverride(ctx, network, address, "")
+}
+
+// DialContextWithIP opens a VLESS tunnel to address using overrideIP as the dial target IP
+// without mutating global CF IP failure counters.
+func (o *Outbound) DialContextWithIP(ctx context.Context, network, address, overrideIP string) (net.Conn, error) {
+	return o.dialWithOverride(ctx, network, address, strings.TrimSpace(overrideIP))
+}
+
+func (o *Outbound) dialWithOverride(ctx context.Context, network, address, overrideIP string) (net.Conn, error) {
 	if !strings.HasPrefix(strings.ToLower(network), "tcp") {
 		return nil, fmt.Errorf("vless outbound currently supports tcp only, got %q", network)
 	}
@@ -209,13 +219,18 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 	}
 
 	if o.cfg.Type == "ws" {
-		return o.dialWS(ctx, reqHeader)
+		return o.dialWSWithOverride(ctx, reqHeader, overrideIP)
 	}
-	return o.dialTCP(ctx, reqHeader)
+	return o.dialTCPWithOverride(ctx, reqHeader, overrideIP)
 }
 
-func (o *Outbound) dialTCP(ctx context.Context, reqHeader []byte) (net.Conn, error) {
-	dialAddr, optIP := o.resolveDialAddr(ctx)
+func (o *Outbound) dialTCPWithOverride(ctx context.Context, reqHeader []byte, overrideIP string) (net.Conn, error) {
+	var dialAddr, optIP string
+	if overrideIP != "" {
+		dialAddr = net.JoinHostPort(overrideIP, o.cfg.ServerPort)
+	} else {
+		dialAddr, optIP = o.resolveDialAddr(ctx)
+	}
 	dialer := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
 	rawConn, err := dialer.DialContext(ctx, "tcp", dialAddr)
 	if err != nil {
@@ -246,7 +261,7 @@ func (o *Outbound) dialTCP(ctx context.Context, reqHeader []byte) (net.Conn, err
 	return &vlessStreamConn{Conn: conn}, nil
 }
 
-func (o *Outbound) dialWS(ctx context.Context, reqHeader []byte) (net.Conn, error) {
+func (o *Outbound) dialWSWithOverride(ctx context.Context, reqHeader []byte, overrideIP string) (net.Conn, error) {
 	scheme := "ws"
 	if o.cfg.Security == "tls" {
 		scheme = "wss"
@@ -274,7 +289,12 @@ func (o *Outbound) dialWS(ctx context.Context, reqHeader []byte) (net.Conn, erro
 	}
 
 	dialWSWithReport := func(dCtx context.Context, earlyData []byte) (*websocket.Conn, error) {
-		dialAddr, optIP := o.resolveDialAddr(dCtx)
+		var dialAddr, optIP string
+		if overrideIP != "" {
+			dialAddr = net.JoinHostPort(overrideIP, o.cfg.ServerPort)
+		} else {
+			dialAddr, optIP = o.resolveDialAddr(dCtx)
+		}
 		dialer := &websocket.Dialer{
 			NetDialContext: func(ndCtx context.Context, network, _ string) (net.Conn, error) {
 				d := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}

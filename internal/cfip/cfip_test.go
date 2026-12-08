@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,7 +36,7 @@ func TestSampleCandidateIPs(t *testing.T) {
 		SampleCount: 60,
 		CacheFile:   filepath.Join(t.TempDir(), "cf.json"),
 	})
-	samples := m.sampleCandidateIPs()
+	samples, _ := m.sampleCandidateIPs(false)
 	if len(samples) != 60 {
 		t.Fatalf("sample count = %d, want 60", len(samples))
 	}
@@ -90,7 +91,7 @@ func TestManagerScanSelectAndFailover(t *testing.T) {
 	m.insecureSkipVerify = true
 	m.candidates = []IPResult{{IP: "127.0.0.1"}}
 
-	m.runScan(context.Background())
+	m.runScan(context.Background(), false)
 
 	snap := m.Snapshot()
 	if snap.CurrentIP != "127.0.0.1" {
@@ -160,8 +161,11 @@ func TestColoLookupAndGeminiSafety(t *testing.T) {
 	if got := GeminiSafety(""); got != "unknown" {
 		t.Fatalf("GeminiSafety('') = %q, want unknown", got)
 	}
-	if !IsCrowdedCIDR("104.16.0.0/13") || !IsCrowdedCIDR("104.24.0.0/14") || IsCrowdedCIDR("172.64.0.0/13") {
-		t.Fatalf("IsCrowdedCIDR mismatch")
+	if Alpha3ToAlpha2("DEU") != "DE" || Alpha3ToAlpha2("IRN") != "IR" || Alpha3ToAlpha2("JPN") != "JP" {
+		t.Fatalf("Alpha3ToAlpha2 mismatch")
+	}
+	if !IsAsiaPacificCountry("JP") || !IsAsiaPacificCountry("KR") || IsAsiaPacificCountry("DE") {
+		t.Fatalf("IsAsiaPacificCountry mismatch")
 	}
 }
 
@@ -171,7 +175,7 @@ func TestSampleCandidateIPsDispersion(t *testing.T) {
 		SampleCount: 208,
 		CacheFile:   filepath.Join(t.TempDir(), "cf.json"),
 	})
-	samples := m.sampleCandidateIPs()
+	samples, _ := m.sampleCandidateIPs(false)
 	if len(samples) != 208 {
 		t.Fatalf("sample count = %d, want 208", len(samples))
 	}
@@ -192,35 +196,26 @@ func TestSampleCandidateIPsDispersion(t *testing.T) {
 
 func TestSelectDiverseResultsAndAutoPick(t *testing.T) {
 	sorted := []IPResult{
-		{IP: "104.16.1.1", CIDR: "104.16.0.0/13", LatencyMs: 40, Colo: "HKG", CountryCode: "HK", GeminiSafe: "restricted", Crowded: true},
-		{IP: "104.16.2.1", CIDR: "104.16.0.0/13", LatencyMs: 45, Colo: "HKG", CountryCode: "HK", GeminiSafe: "restricted", Crowded: true},
-		{IP: "104.16.3.1", CIDR: "104.16.0.0/13", LatencyMs: 50, Colo: "FRA", CountryCode: "DE", GeminiSafe: "safe", Crowded: true},
-		{IP: "104.24.1.1", CIDR: "104.24.0.0/14", LatencyMs: 55, Colo: "SIN", CountryCode: "SG", GeminiSafe: "safe", Crowded: true},
-		{IP: "172.64.1.1", CIDR: "172.64.0.0/13", LatencyMs: 65, Colo: "FRA", CountryCode: "DE", GeminiSafe: "safe", Crowded: false},
-		{IP: "162.158.1.1", CIDR: "162.158.0.0/16", LatencyMs: 70, Colo: "NRT", CountryCode: "JP", GeminiSafe: "safe", Crowded: false},
-		{IP: "141.101.64.1", CIDR: "141.101.64.0/18", LatencyMs: 80, Colo: "SJC", CountryCode: "US", GeminiSafe: "safe", Crowded: false},
+		{IP: "104.16.1.1", CIDR: "104.16.0.0/13", LatencyMs: 40, Colo: "HKG", CountryCode: "HK", GeminiSafe: "restricted", Score: 840},
+		{IP: "104.16.2.1", CIDR: "104.16.0.0/13", LatencyMs: 45, Colo: "HKG", CountryCode: "HK", GeminiSafe: "restricted", Score: 845},
+		{IP: "104.16.3.1", CIDR: "104.16.0.0/13", LatencyMs: 50, Colo: "FRA", CountryCode: "DE", GeminiSafe: "safe", ProxyTested: true, GoogleLatencyMs: 120, GeminiChecked: true, GeminiStatus: "available", Score: 90},
+		{IP: "104.24.1.1", CIDR: "104.24.0.0/14", LatencyMs: 55, Colo: "SIN", CountryCode: "SG", GeminiSafe: "safe", ProxyTested: true, GoogleLatencyMs: 150, GeminiChecked: true, GeminiStatus: "available", Score: 120},
+		{IP: "172.64.1.1", CIDR: "172.64.0.0/13", LatencyMs: 65, Colo: "FRA", CountryCode: "DE", GeminiSafe: "safe", Score: 365},
+		{IP: "162.158.1.1", CIDR: "162.158.0.0/16", LatencyMs: 70, Colo: "NRT", CountryCode: "JP", GeminiSafe: "safe", Score: 370},
+		{IP: "141.101.64.1", CIDR: "141.101.64.0/18", LatencyMs: 80, Colo: "SJC", CountryCode: "US", GeminiSafe: "safe", Score: 380},
 	}
 
-	selected := selectDiverseResults(sorted, 5, 2, 2)
+	selected := selectDiverseResults(sorted, 5, 2)
 	if len(selected) != 5 {
 		t.Fatalf("selected len = %d, want 5", len(selected))
-	}
-	crowded := 0
-	for _, r := range selected {
-		if r.Crowded {
-			crowded++
-		}
-	}
-	if crowded > 2 {
-		t.Fatalf("crowded count = %d, want <= 2", crowded)
 	}
 
 	best := pickBestAutoIP(selected)
 	if best == "104.16.1.1" || best == "104.16.2.1" {
 		t.Fatalf("pickBestAutoIP picked restricted HKG IP %q despite safe candidates", best)
 	}
-	if best != "172.64.1.1" {
-		t.Fatalf("pickBestAutoIP = %q, want non-crowded safe 172.64.1.1 (within 60ms of 104.16.3.1)", best)
+	if best != "104.16.3.1" {
+		t.Fatalf("pickBestAutoIP = %q, want 104.16.3.1 (lowest composite score)", best)
 	}
 }
 
@@ -256,4 +251,237 @@ func TestUpdateOptions(t *testing.T) {
 	if cidr := m.MatchCIDR("1.2.3.4"); cidr != "1.2.3.0/24" {
 		t.Fatalf("MatchCIDR(1.2.3.4) = %q, want 1.2.3.0/24", cidr)
 	}
+}
+
+func TestCheckGeminiStatuses(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		redirectTo string
+		body       string
+		wantStatus string
+		wantRegion string
+	}{
+		{
+			name:       "DEU available",
+			status:     http.StatusOK,
+			body:       `<script>window.WIZ_global_data = {"x":1,"c":",2,1,200,\"DEU\",null"};</script>` + `,2,1,200,"DEU",null`,
+			wantStatus: "available",
+			wantRegion: "DE",
+		},
+		{
+			name:       "HKG restricted",
+			status:     http.StatusOK,
+			body:       `window.WIZ_global_data = [",2,1,200,\"HKG\"",2,1,200,"HKG"]`,
+			wantStatus: "restricted",
+			wantRegion: "HK",
+		},
+		{
+			name:       "IRN restricted",
+			status:     http.StatusOK,
+			body:       `["foo","",2,1,200,"IRN",null]`,
+			wantStatus: "restricted",
+			wantRegion: "IR",
+		},
+		{
+			name:       "429 blocked",
+			status:     http.StatusTooManyRequests,
+			body:       `too many requests`,
+			wantStatus: "blocked",
+		},
+		{
+			name:       "redirect to faq",
+			status:     http.StatusFound,
+			redirectTo: "/faq",
+			wantStatus: "restricted",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/faq" {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("Gemini isn't currently supported in your country"))
+					return
+				}
+				if tc.redirectTo != "" {
+					http.Redirect(w, r, tc.redirectTo, tc.status)
+					return
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			u, _ := url.Parse(srv.URL)
+			dialFn := func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, u.Host)
+			}
+			got := checkGemini(context.Background(), dialFn, srv.URL+"/app", true)
+			if got.Status != tc.wantStatus {
+				t.Fatalf("status = %q, want %q", got.Status, tc.wantStatus)
+			}
+			if tc.wantRegion != "" && got.Region != tc.wantRegion {
+				t.Fatalf("region = %q, want %q", got.Region, tc.wantRegion)
+			}
+		})
+	}
+}
+
+func TestProxyGoogleAndGeminiPipeline(t *testing.T) {
+	// Edge trace server listening on 0.0.0.0 so both 127.0.0.1 and 127.0.0.2 can reach it.
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edgeSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/cdn-cgi/trace" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("fl=1f1\ncolo=FRA\n"))
+	}))
+	edgeSrv.Listener = ln
+	edgeSrv.StartTLS()
+	defer edgeSrv.Close()
+	_, edgePort, _ := net.SplitHostPort(ln.Addr().String())
+
+	// Proxied Google + Gemini server.
+	var googleHits atomic.Int32
+	proxyTargetSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/generate_204" {
+			googleHits.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.URL.Path == "/app" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`["",2,1,200,"DEU",null]`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer proxyTargetSrv.Close()
+	targetU, _ := url.Parse(proxyTargetSrv.URL)
+
+	m := NewManager(Options{
+		Enabled:          true,
+		SampleCount:      2,
+		Concurrency:      2,
+		Timeout:          2 * time.Second,
+		TopCount:         5,
+		GoogleTestRounds: 4,
+		GoogleTestCount:  5,
+		CacheFile:        filepath.Join(t.TempDir(), "cf.json"),
+		TestHost:         "example.com",
+		CustomCIDRs:      []string{"127.0.0.1/32", "127.0.0.2/32"},
+	})
+	m.cidrs = parseCIDRList([]string{"127.0.0.1/32", "127.0.0.2/32"})
+	m.scanCIDRs = m.cidrs
+	m.probePort = edgePort
+	m.insecureSkipVerify = true
+	m.googleTestURL = proxyTargetSrv.URL + "/generate_204"
+	m.geminiTestURL = proxyTargetSrv.URL + "/app"
+	m.googleRoundDelay = 5 * time.Millisecond
+	m.candidates = []IPResult{{IP: "127.0.0.1"}, {IP: "127.0.0.2"}}
+
+	// Make 127.0.0.1 slow (or 50% lossy) on proxy Google, and 127.0.0.2 fast + Gemini DEU available.
+	var ip1Calls atomic.Int32
+	m.SetProxyDialer(func(ctx context.Context, cfIP, network, _ string) (net.Conn, error) {
+		if cfIP == "127.0.0.1" {
+			n := ip1Calls.Add(1)
+			if n <= 4 && n%2 == 0 {
+				return nil, fmt.Errorf("simulated evening peak packet loss")
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, targetU.Host)
+	})
+
+	m.runScan(context.Background(), false)
+
+	snap := m.Snapshot()
+	if !snap.ProxyProbeEnabled {
+		t.Fatalf("expected ProxyProbeEnabled = true")
+	}
+	if snap.CurrentIP != "127.0.0.2" {
+		t.Fatalf("CurrentIP = %q, want 127.0.0.2 (0%% proxy loss & faster Google)", snap.CurrentIP)
+	}
+	if !snap.CurrentGeminiChecked || snap.CurrentGeminiStatus != "available" || snap.CurrentGeminiRegion != "DE" {
+		t.Fatalf("unexpected current Gemini state: checked=%v status=%q region=%q",
+			snap.CurrentGeminiChecked, snap.CurrentGeminiStatus, snap.CurrentGeminiRegion)
+	}
+	if googleHits.Load() < 6 {
+		t.Fatalf("expected multi-round Google probes (>=6 hits), got %d", googleHits.Load())
+	}
+}
+
+func TestElitePoolPersistenceNeighborhoodAndEviction(t *testing.T) {
+	cacheFile := filepath.Join(t.TempDir(), "pool.json")
+	m := NewManager(Options{
+		Enabled:     true,
+		SampleCount: 40,
+		PoolMaxSize: 5,
+		CacheFile:   cacheFile,
+		TestHost:    "speed.cloudflare.com",
+	})
+
+	now := time.Now().UTC()
+	m.mu.Lock()
+	m.currentIP = "172.64.10.5"
+	m.updatePoolLocked([]IPResult{
+		{IP: "172.64.10.5", CIDR: "172.64.0.0/13", Colo: "NRT", CountryCode: "JP", LatencyMs: 60, Score: 100},
+		{IP: "162.158.20.8", CIDR: "162.158.0.0/16", Colo: "FRA", CountryCode: "DE", LatencyMs: 120, Score: 150},
+	}, map[string]bool{"172.64.10.5": true, "162.158.20.8": true}, now)
+	_ = m.saveCacheLocked()
+	m.mu.Unlock()
+
+	// Verify pool persistence across reload.
+	reloaded := NewManager(Options{
+		Enabled:     true,
+		SampleCount: 40,
+		CacheFile:   cacheFile,
+		TestHost:    "speed.cloudflare.com",
+	})
+	if reloaded.Snapshot().PoolSize != 2 {
+		t.Fatalf("reloaded PoolSize = %d, want 2", reloaded.Snapshot().PoolSize)
+	}
+
+	// Verify pool IPs are prioritized + /24 neighbors are sampled.
+	samples, poolSet := reloaded.sampleCandidateIPs(false)
+	if !poolSet["172.64.10.5"] || !poolSet["162.158.20.8"] {
+		t.Fatalf("poolSet missing seeded IPs: %+v", poolSet)
+	}
+	hasJPNeighbor := false
+	for _, ip := range samples {
+		if ip != "172.64.10.5" && strings.HasPrefix(ip, "172.64.10.") {
+			hasJPNeighbor = true
+			break
+		}
+	}
+	if !hasJPNeighbor {
+		t.Fatalf("expected /24 neighborhood sampling around 172.64.10.x")
+	}
+
+	// Verify poolOnly mode returns only current + pool IPs.
+	poolOnlySamples, _ := reloaded.sampleCandidateIPs(true)
+	if len(poolOnlySamples) != 2 {
+		t.Fatalf("poolOnly sample len = %d, want 2 (%v)", len(poolOnlySamples), poolOnlySamples)
+	}
+
+	// Verify gradual eviction after 3 consecutive failures.
+	reloaded.mu.Lock()
+	for i := 0; i < 2; i++ {
+		reloaded.updatePoolLocked(nil, map[string]bool{"162.158.20.8": true}, now)
+		if _, ok := reloaded.pool["162.158.20.8"]; !ok {
+			t.Fatalf("evicted 162.158.20.8 too early at fail %d", i+1)
+		}
+	}
+	reloaded.updatePoolLocked(nil, map[string]bool{"162.158.20.8": true}, now)
+	if _, ok := reloaded.pool["162.158.20.8"]; ok {
+		t.Fatalf("expected 162.158.20.8 to be evicted after 3 consecutive failures")
+	}
+	reloaded.mu.Unlock()
 }

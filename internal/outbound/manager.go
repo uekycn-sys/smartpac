@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -334,6 +335,9 @@ func (m *Manager) toInfoLocked(n *managedNode) NodeInfo {
 	return info
 }
 
+// ErrNoCFOutbound is returned when no configured outbound supports per-connection Cloudflare IP override.
+var ErrNoCFOutbound = errors.New("no cloudflare-capable outbound node configured")
+
 // DialContext dials target address through the currently active outbound.
 func (m *Manager) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	ob := m.Active()
@@ -345,6 +349,35 @@ func (m *Manager) DialContext(ctx context.Context, network, address string) (net
 		return nil, err
 	}
 	return m.trackConn(conn), nil
+}
+
+// DialWithCFIP dials target address through a Cloudflare-capable outbound using a specific cfIP override.
+// Connections opened here are not added to activeConns so candidate probing never interrupts user traffic.
+func (m *Manager) DialWithCFIP(ctx context.Context, cfIP, network, address string) (net.Conn, error) {
+	m.mu.RLock()
+	var selected IPOverrideDialer
+	for _, n := range m.nodes {
+		if n.name == m.activeName {
+			if d, ok := n.outbound.(IPOverrideDialer); ok {
+				selected = d
+			}
+			break
+		}
+	}
+	if selected == nil {
+		for _, n := range m.nodes {
+			if d, ok := n.outbound.(IPOverrideDialer); ok {
+				selected = d
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+
+	if selected == nil {
+		return nil, ErrNoCFOutbound
+	}
+	return selected.DialContextWithIP(ctx, network, address, cfIP)
 }
 
 // CheckExitIP queries external IP echo endpoints using a fresh non-pooled connection through the active outbound.

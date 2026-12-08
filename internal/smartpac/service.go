@@ -640,7 +640,16 @@ func (s *Service) handleAPICFIPScan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Cloudflare 优选 IP 功能未初始化"})
 		return
 	}
-	started := mgr.TriggerScan()
+	var body struct {
+		Mode string `json:"mode"`
+	}
+	_ = readJSONBody(r, &body)
+	var started bool
+	if strings.EqualFold(strings.TrimSpace(body.Mode), "pool") {
+		started = mgr.TriggerPoolScan()
+	} else {
+		started = mgr.TriggerScan()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": started, "cfip": mgr.Snapshot()})
 }
 

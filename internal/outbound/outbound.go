@@ -26,6 +26,12 @@ type DialInfoProvider interface {
 	DialInfo() (dialAddr string, cfOptimized bool)
 }
 
+// IPOverrideDialer is an optional interface for outbounds that can dial a specific
+// edge IP override for a single connection without mutating global health state.
+type IPOverrideDialer interface {
+	DialContextWithIP(ctx context.Context, network, address, overrideIP string) (net.Conn, error)
+}
+
 // PacketConn is an optional UDP packet connection abstraction for future UDP relay support.
 type PacketConn interface {
 	ReadFrom(b []byte) (int, net.Addr, error)

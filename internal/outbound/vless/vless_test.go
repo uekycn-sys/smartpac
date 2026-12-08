@@ -276,3 +276,69 @@ func TestVlessCFIPResolverRedirect(t *testing.T) {
 		t.Fatalf("expected ReportSuccess to be called")
 	}
 }
+
+func TestVlessDialContextWithIPNoGlobalReport(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		early, _ := base64.RawURLEncoding.DecodeString(r.Header.Get("Sec-WebSocket-Protocol"))
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+
+		var buf bytes.Buffer
+		buf.Write(early)
+		for buf.Len() < 23 {
+			_, msg, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			buf.Write(msg)
+		}
+		raw := buf.Bytes()
+		headerEnd := 23 + int(raw[22])
+		resp := append([]byte{0x00, 0x00}, raw[headerEnd:]...)
+		_ = ws.WriteMessage(websocket.BinaryMessage, resp)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port := u.Port()
+
+	mr := &mockCFResolver{isCF: true, ip: "198.51.100.1"} // unreachable global IP
+	SetCFIPResolver(mr)
+	defer SetCFIPResolver(nil)
+
+	wsPath := url.QueryEscape("/vl/test?ed=2560")
+	uri := "vless://11111111-2222-3333-4444-555555555555@cf.ueky.cn:" + port +
+		"?encryption=none&security=tls&type=ws&host=cf.ueky.cn&sni=cf.ueky.cn&allowInsecure=1&path=" + wsPath + "#BPB"
+
+	ob, err := New(uri)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	// Override with reachable 127.0.0.1 instead of global 198.51.100.1
+	conn, err := ob.DialContextWithIP(context.Background(), "tcp", "example.com:80", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("DialContextWithIP failed: %v", err)
+	}
+	defer conn.Close()
+
+	payload := []byte("OVERRIDE-OK")
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("ReadFull failed: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("echo mismatch: %q", got)
+	}
+	if mr.success.Load() != 0 || mr.failure.Load() != 0 {
+		t.Fatalf("expected DialContextWithIP not to mutate global resolver counters, got success=%d failure=%d",
+			mr.success.Load(), mr.failure.Load())
+	}
+}

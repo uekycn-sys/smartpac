@@ -84,15 +84,18 @@ func parseCIDRList(cidrs []string) []*net.IPNet {
 
 // Options configures Cloudflare optimal IP discovery and failover.
 type Options struct {
-	Enabled         bool
-	SampleCount     int
-	Concurrency     int
-	Timeout         time.Duration
-	TopCount        int
-	RefreshInterval time.Duration
-	CacheFile       string
-	TestHost        string
-	CustomCIDRs     []string
+	Enabled          bool
+	SampleCount      int
+	Concurrency      int
+	Timeout          time.Duration
+	TopCount         int
+	RefreshInterval  time.Duration
+	CacheFile        string
+	TestHost         string
+	CustomCIDRs      []string
+	GoogleTestRounds int
+	GoogleTestCount  int
+	PoolMaxSize      int
 }
 
 func (o Options) withDefaults() Options {
@@ -117,49 +120,97 @@ func (o Options) withDefaults() Options {
 	if o.TestHost == "" {
 		o.TestHost = "speed.cloudflare.com"
 	}
+	if o.GoogleTestRounds <= 0 {
+		o.GoogleTestRounds = 4
+	}
+	if o.GoogleTestCount <= 0 {
+		o.GoogleTestCount = 12
+	}
+	if o.PoolMaxSize <= 0 {
+		o.PoolMaxSize = 64
+	}
 	return o
 }
 
 // IPResult stores benchmark results for a single Cloudflare edge IP.
 type IPResult struct {
-	IP          string  `json:"ip"`
-	CIDR        string  `json:"cidr,omitempty"`
-	LatencyMs   int64   `json:"latencyMs"`
-	Colo        string  `json:"colo,omitempty"`
-	CountryCode string  `json:"countryCode,omitempty"`
-	Location    string  `json:"location,omitempty"`
-	GeminiSafe  string  `json:"geminiSafe,omitempty"`
-	Crowded     bool    `json:"crowded,omitempty"`
-	LossRate    float64 `json:"lossRate"`
-	TestedAt    string  `json:"testedAt"`
+	IP              string  `json:"ip"`
+	CIDR            string  `json:"cidr,omitempty"`
+	LatencyMs       int64   `json:"latencyMs"`
+	Colo            string  `json:"colo,omitempty"`
+	CountryCode     string  `json:"countryCode,omitempty"`
+	Location        string  `json:"location,omitempty"`
+	GeminiSafe      string  `json:"geminiSafe,omitempty"`
+	LossRate        float64 `json:"lossRate"`
+	GoogleLatencyMs int64   `json:"googleLatencyMs,omitempty"`
+	GoogleJitterMs  int64   `json:"googleJitterMs,omitempty"`
+	ProxyLossRate   float64 `json:"proxyLossRate,omitempty"`
+	ProxyTested     bool    `json:"proxyTested,omitempty"`
+	GeminiStatus    string  `json:"geminiStatus,omitempty"`
+	GeminiRegion    string  `json:"geminiRegion,omitempty"`
+	GeminiChecked   bool    `json:"geminiChecked,omitempty"`
+	Score           float64 `json:"score,omitempty"`
+	FromPool        bool    `json:"fromPool,omitempty"`
+	TestedAt        string  `json:"testedAt"`
+}
+
+// PoolEntry stores long-lived historical performance for an elite cached Cloudflare IP.
+type PoolEntry struct {
+	IP               string  `json:"ip"`
+	CIDR             string  `json:"cidr,omitempty"`
+	Colo             string  `json:"colo,omitempty"`
+	CountryCode      string  `json:"countryCode,omitempty"`
+	Location         string  `json:"location,omitempty"`
+	Score            float64 `json:"score"`
+	LatencyMs        int64   `json:"latencyMs"`
+	GoogleLatencyMs  int64   `json:"googleLatencyMs,omitempty"`
+	GoogleJitterMs   int64   `json:"googleJitterMs,omitempty"`
+	ProxyLossRate    float64 `json:"proxyLossRate,omitempty"`
+	GeminiStatus     string  `json:"geminiStatus,omitempty"`
+	GeminiRegion     string  `json:"geminiRegion,omitempty"`
+	GeminiSafe       string  `json:"geminiSafe,omitempty"`
+	GeminiChecked    bool    `json:"geminiChecked,omitempty"`
+	ProxyTested      bool    `json:"proxyTested,omitempty"`
+	SuccessCount     int     `json:"successCount"`
+	ConsecutiveFails int     `json:"consecutiveFails"`
+	LastTestedAt     string  `json:"lastTestedAt"`
+	LastGoodAt       string  `json:"lastGoodAt"`
 }
 
 // Snapshot exposes current Cloudflare optimal IP state for the dashboard API.
 type Snapshot struct {
-	Enabled            bool       `json:"enabled"`
-	Scanning           bool       `json:"scanning"`
-	TestHost           string     `json:"testHost,omitempty"`
-	CurrentIP          string     `json:"currentIP"`
-	CurrentColo        string     `json:"currentColo,omitempty"`
-	CurrentCountryCode string     `json:"currentCountryCode,omitempty"`
-	CurrentLocation    string     `json:"currentLocation,omitempty"`
-	CurrentGeminiSafe  string     `json:"currentGeminiSafe,omitempty"`
-	CurrentLatencyMs   *int64     `json:"currentLatencyMs,omitempty"`
-	ManualOverride     bool       `json:"manualOverride"`
-	LastUpdated        *string    `json:"lastUpdated,omitempty"`
-	LastError          string     `json:"lastError,omitempty"`
-	TestedCount        int        `json:"testedCount"`
-	CIDRCount          int        `json:"cidrCount"`
-	Candidates         []IPResult `json:"candidates"`
+	Enabled                bool       `json:"enabled"`
+	Scanning               bool       `json:"scanning"`
+	ScanPhase              string     `json:"scanPhase,omitempty"`
+	TestHost               string     `json:"testHost,omitempty"`
+	CurrentIP              string     `json:"currentIP"`
+	CurrentColo            string     `json:"currentColo,omitempty"`
+	CurrentCountryCode     string     `json:"currentCountryCode,omitempty"`
+	CurrentLocation        string     `json:"currentLocation,omitempty"`
+	CurrentGeminiSafe      string     `json:"currentGeminiSafe,omitempty"`
+	CurrentGeminiStatus    string     `json:"currentGeminiStatus,omitempty"`
+	CurrentGeminiRegion    string     `json:"currentGeminiRegion,omitempty"`
+	CurrentGeminiChecked   bool       `json:"currentGeminiChecked,omitempty"`
+	CurrentLatencyMs       *int64     `json:"currentLatencyMs,omitempty"`
+	CurrentGoogleLatencyMs *int64     `json:"currentGoogleLatencyMs,omitempty"`
+	ManualOverride         bool       `json:"manualOverride"`
+	LastUpdated            *string    `json:"lastUpdated,omitempty"`
+	LastError              string     `json:"lastError,omitempty"`
+	TestedCount            int        `json:"testedCount"`
+	CIDRCount              int        `json:"cidrCount"`
+	PoolSize               int        `json:"poolSize"`
+	ProxyProbeEnabled      bool       `json:"proxyProbeEnabled"`
+	Candidates             []IPResult `json:"candidates"`
 }
 
 type persistedState struct {
-	TestHost       string     `json:"testHost,omitempty"`
-	CurrentIP      string     `json:"currentIP"`
-	ManualOverride bool       `json:"manualOverride,omitempty"`
-	LastUpdated    *string    `json:"lastUpdated,omitempty"`
-	TestedCount    int        `json:"testedCount,omitempty"`
-	Candidates     []IPResult `json:"candidates"`
+	TestHost       string      `json:"testHost,omitempty"`
+	CurrentIP      string      `json:"currentIP"`
+	ManualOverride bool        `json:"manualOverride,omitempty"`
+	LastUpdated    *string     `json:"lastUpdated,omitempty"`
+	TestedCount    int         `json:"testedCount,omitempty"`
+	Candidates     []IPResult  `json:"candidates"`
+	Pool           []PoolEntry `json:"pool,omitempty"`
 }
 
 // IsCloudflareIP reports whether ip belongs to Cloudflare's official IPv4 CIDR ranges.
@@ -222,20 +273,26 @@ type Manager struct {
 	cidrs          []*net.IPNet
 	scanCIDRs      []*net.IPNet
 	scanning       bool
+	scanPhase      string
 	currentIP      string
 	manualOverride bool
 	lastUpdated    *string
 	lastError      string
 	testedCount    int
 	candidates     []IPResult
+	pool           map[string]*PoolEntry
 	failCounts     map[string]int
 	onIPChange     func(oldIP, newIP string)
+	proxyDialer    func(ctx context.Context, cfIP, network, address string) (net.Conn, error)
 	optsChangedCh  chan struct{}
 
 	// test hooks (zero values in production)
 	probePort          string
 	insecureSkipVerify bool
 	lookupHostFn       func(ctx context.Context, host string) (bool, error)
+	googleTestURL      string
+	geminiTestURL      string
+	googleRoundDelay   time.Duration
 }
 
 // NewManager creates a Manager and loads any persisted optimal IP cache from disk.
@@ -244,12 +301,16 @@ func NewManager(opts Options) *Manager {
 	cidrs, scanCIDRs := buildCIDRSets(opts.CustomCIDRs)
 
 	m := &Manager{
-		opts:          opts,
-		cidrs:         cidrs,
-		scanCIDRs:     scanCIDRs,
-		failCounts:    make(map[string]int),
-		optsChangedCh: make(chan struct{}, 1),
-		probePort:     "443",
+		opts:             opts,
+		cidrs:            cidrs,
+		scanCIDRs:        scanCIDRs,
+		pool:             make(map[string]*PoolEntry),
+		failCounts:       make(map[string]int),
+		optsChangedCh:    make(chan struct{}, 1),
+		probePort:        "443",
+		googleTestURL:    defaultGoogleProbeURL,
+		geminiTestURL:    defaultGeminiCheckURL,
+		googleRoundDelay: 200 * time.Millisecond,
 	}
 	m.loadCache()
 	return m
@@ -333,13 +394,26 @@ func (m *Manager) enrichResultLocked(r *IPResult) {
 	if r.CIDR == "" {
 		r.CIDR = m.matchCIDRLocked(r.IP)
 	}
-	r.Crowded = IsCrowdedCIDR(r.CIDR)
 	if info, ok := LookupColo(r.Colo); ok {
 		r.CountryCode = info.CountryCode
 		r.Location = FormatLocation(info)
-		r.GeminiSafe = GeminiSafety(info.CountryCode)
+	}
+	if r.GeminiChecked {
+		switch r.GeminiStatus {
+		case "available":
+			r.GeminiSafe = "safe"
+		case "restricted", "blocked":
+			r.GeminiSafe = "restricted"
+		default:
+			r.GeminiSafe = GeminiSafety(r.CountryCode)
+		}
 	} else {
 		r.GeminiSafe = GeminiSafety(r.CountryCode)
+	}
+	if !r.FromPool && m.pool != nil {
+		if _, ok := m.pool[r.IP]; ok {
+			r.FromPool = true
+		}
 	}
 }
 
@@ -369,6 +443,13 @@ func (m *Manager) SetOnIPChange(fn func(oldIP, newIP string)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.onIPChange = fn
+}
+
+// SetProxyDialer registers a dialer used to benchmark candidate IPs through the real proxy tunnel.
+func (m *Manager) SetProxyDialer(fn func(ctx context.Context, cfIP, network, address string) (net.Conn, error)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.proxyDialer = fn
 }
 
 // IsCloudflareHost checks whether host (IP or domain) points to Cloudflare IP ranges.
@@ -445,23 +526,33 @@ func (m *Manager) needsInitialScan() bool {
 	return time.Since(ts) > m.opts.RefreshInterval
 }
 
-// TriggerScan launches an asynchronous Cloudflare optimal IP scan if one is not already running.
+// TriggerScan launches an asynchronous full Cloudflare optimal IP scan if one is not already running.
 func (m *Manager) TriggerScan() bool {
+	return m.triggerScanMode(false)
+}
+
+// TriggerPoolScan launches an asynchronous fast re-benchmark of the elite cached pool.
+// If the pool is empty, it falls back to a full scan.
+func (m *Manager) TriggerPoolScan() bool {
+	return m.triggerScanMode(true)
+}
+
+func (m *Manager) triggerScanMode(poolOnly bool) bool {
 	m.mu.Lock()
-	if !m.opts.Enabled {
+	if !m.opts.Enabled || m.scanning {
 		m.mu.Unlock()
 		return false
 	}
-	if m.scanning {
-		m.mu.Unlock()
-		return false
+	if poolOnly && len(m.pool) == 0 && m.currentIP == "" {
+		poolOnly = false
 	}
 	m.scanning = true
+	m.scanPhase = "edge"
 	m.lastError = ""
 	m.mu.Unlock()
 
 	go func() {
-		m.runScan(context.Background())
+		m.runScan(context.Background(), poolOnly)
 	}()
 	return true
 }
@@ -532,13 +623,28 @@ func (m *Manager) ReportFailure(ip string) {
 		oldIP = m.currentIP
 		m.failCounts[ip] = 0
 		m.manualOverride = false
+		if entry, ok := m.pool[oldIP]; ok {
+			entry.ConsecutiveFails++
+			entry.Score += 400
+			if entry.ConsecutiveFails >= 3 {
+				delete(m.pool, oldIP)
+			}
+		}
 
-		// Rotate to the next candidate IP.
+		// Rotate to the best remaining candidate IP (prefer non-restricted).
 		nextIP := ""
 		for _, cand := range m.candidates {
-			if cand.IP != oldIP {
+			if cand.IP != oldIP && cand.GeminiSafe != "restricted" {
 				nextIP = cand.IP
 				break
+			}
+		}
+		if nextIP == "" {
+			for _, cand := range m.candidates {
+				if cand.IP != oldIP {
+					nextIP = cand.IP
+					break
+				}
 			}
 		}
 		if nextIP != "" {
@@ -571,16 +677,24 @@ func (m *Manager) Snapshot() Snapshot {
 	cands := make([]IPResult, len(m.candidates))
 	copy(cands, m.candidates)
 
-	var colo, countryCode, location, geminiSafe string
-	var lat *int64
+	var colo, countryCode, location, geminiSafe, geminiStatus, geminiRegion string
+	var geminiChecked bool
+	var lat, googleLat *int64
 	for _, c := range cands {
 		if c.IP == m.currentIP {
 			colo = c.Colo
 			countryCode = c.CountryCode
 			location = c.Location
 			geminiSafe = c.GeminiSafe
+			geminiStatus = c.GeminiStatus
+			geminiRegion = c.GeminiRegion
+			geminiChecked = c.GeminiChecked
 			v := c.LatencyMs
 			lat = &v
+			if c.ProxyTested && c.GoogleLatencyMs > 0 {
+				gv := c.GoogleLatencyMs
+				googleLat = &gv
+			}
 			break
 		}
 	}
@@ -589,26 +703,33 @@ func (m *Manager) Snapshot() Snapshot {
 	}
 
 	return Snapshot{
-		Enabled:            m.opts.Enabled,
-		Scanning:           m.scanning,
-		TestHost:           m.opts.TestHost,
-		CurrentIP:          m.currentIP,
-		CurrentColo:        colo,
-		CurrentCountryCode: countryCode,
-		CurrentLocation:    location,
-		CurrentGeminiSafe:  geminiSafe,
-		CurrentLatencyMs:   lat,
-		ManualOverride:     m.manualOverride,
-		LastUpdated:        m.lastUpdated,
-		LastError:          m.lastError,
-		TestedCount:        m.testedCount,
-		CIDRCount:          len(m.scanCIDRs),
-		Candidates:         cands,
+		Enabled:                m.opts.Enabled,
+		Scanning:               m.scanning,
+		ScanPhase:              m.scanPhase,
+		TestHost:               m.opts.TestHost,
+		CurrentIP:              m.currentIP,
+		CurrentColo:            colo,
+		CurrentCountryCode:     countryCode,
+		CurrentLocation:        location,
+		CurrentGeminiSafe:      geminiSafe,
+		CurrentGeminiStatus:    geminiStatus,
+		CurrentGeminiRegion:    geminiRegion,
+		CurrentGeminiChecked:   geminiChecked,
+		CurrentLatencyMs:       lat,
+		CurrentGoogleLatencyMs: googleLat,
+		ManualOverride:         m.manualOverride,
+		LastUpdated:            m.lastUpdated,
+		LastError:              m.lastError,
+		TestedCount:            m.testedCount,
+		CIDRCount:              len(m.scanCIDRs),
+		PoolSize:               len(m.pool),
+		ProxyProbeEnabled:      m.proxyDialer != nil,
+		Candidates:             cands,
 	}
 }
 
-func (m *Manager) runScan(ctx context.Context) {
-	samples := m.sampleCandidateIPs()
+func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
+	samples, poolSet := m.sampleCandidateIPs(poolOnly)
 	stage1 := m.probeBatch(ctx, samples)
 
 	sort.Slice(stage1, func(i, j int) bool {
@@ -618,27 +739,62 @@ func (m *Manager) runScan(ctx context.Context) {
 		return stage1[i].IP < stage1[j].IP
 	})
 
-	nowISO := time.Now().UTC().Format(time.RFC3339)
+	now := time.Now().UTC()
+	nowISO := now.Format(time.RFC3339)
 
 	if len(stage1) == 0 {
 		m.mu.Lock()
 		m.scanning = false
+		m.scanPhase = ""
 		m.testedCount = len(samples)
 		m.lastError = "未探测到可用的 Cloudflare 优选 IP"
+		if poolOnly {
+			testedSet := make(map[string]bool, len(samples))
+			for _, ip := range samples {
+				testedSet[ip] = true
+			}
+			m.updatePoolLocked(nil, testedSet, now)
+		}
 		m.mu.Unlock()
 		return
 	}
 
 	m.mu.RLock()
 	topCount := m.opts.TopCount
+	currentIP := m.currentIP
+	proxyDialer := m.proxyDialer
+	googleRounds := m.opts.GoogleTestRounds
+	googleCount := m.opts.GoogleTestCount
+	googleURL := m.googleTestURL
+	geminiURL := m.geminiTestURL
+	roundDelay := m.googleRoundDelay
+	insecureSkip := m.insecureSkipVerify
 	for i := range stage1 {
 		m.enrichResultLocked(&stage1[i])
+		if poolSet[stage1[i].IP] {
+			stage1[i].FromPool = true
+		}
 	}
 	m.mu.RUnlock()
 
-	// Stage 2: pick diverse candidates across PoPs and CIDRs and re-probe twice more (3 total samples).
-	stage2Limit := max(26, topCount*2)
-	diverseStage1 := selectDiverseResults(stage1, stage2Limit, 3, max(4, stage2Limit/3))
+	// Stage 2: pick diverse candidates + healthy pool entries and re-probe twice more (3 total samples).
+	stage2Limit := max(24, topCount*2)
+	diverseStage1 := selectDiverseResults(stage1, stage2Limit, max(3, stage2Limit/3))
+	selectedStage2 := make(map[string]bool, len(diverseStage1))
+	for _, r := range diverseStage1 {
+		selectedStage2[r.IP] = true
+	}
+	// Ensure healthy pool IPs from stage1 are also included in stage2 re-probing.
+	for _, r := range stage1 {
+		if len(diverseStage1) >= stage2Limit+8 {
+			break
+		}
+		if r.FromPool && !selectedStage2[r.IP] {
+			diverseStage1 = append(diverseStage1, r)
+			selectedStage2[r.IP] = true
+		}
+	}
+
 	topN := len(diverseStage1)
 	topIPs := make([]string, topN)
 	firstRound := make(map[string]IPResult, topN)
@@ -689,15 +845,10 @@ func (m *Manager) runScan(ctx context.Context) {
 			LatencyMs: avgMs,
 			Colo:      st.colo,
 			LossRate:  lossRate,
+			FromPool:  poolSet[ip],
 			TestedAt:  nowISO,
 		})
 	}
-
-	m.mu.RLock()
-	for i := range allResults {
-		m.enrichResultLocked(&allResults[i])
-	}
-	m.mu.RUnlock()
 
 	sort.Slice(allResults, func(i, j int) bool {
 		if allResults[i].LossRate != allResults[j].LossRate {
@@ -709,21 +860,103 @@ func (m *Manager) runScan(ctx context.Context) {
 		return allResults[i].IP < allResults[j].IP
 	})
 
-	maxCrowded := max(2, topCount/5)
-	finalResults := selectDiverseResults(allResults, topCount, 2, maxCrowded)
+	// Stage 3: Multi-round real proxy Google speed test + Gemini region check on top candidates.
+	if proxyDialer != nil && len(allResults) > 0 {
+		m.mu.Lock()
+		m.scanPhase = "google"
+		m.mu.Unlock()
+
+		probeLimit := min(googleCount, len(allResults))
+		probeIndices := make([]int, 0, probeLimit+1)
+		inProbe := make(map[int]bool, probeLimit+1)
+		for i := 0; i < probeLimit; i++ {
+			probeIndices = append(probeIndices, i)
+			inProbe[i] = true
+		}
+		if currentIP != "" {
+			for i := probeLimit; i < len(allResults); i++ {
+				if allResults[i].IP == currentIP && !inProbe[i] {
+					probeIndices = append(probeIndices, i)
+					inProbe[i] = true
+					break
+				}
+			}
+		}
+
+		const googleConc = 3
+		jobs := make(chan int, len(probeIndices))
+		for _, idx := range probeIndices {
+			jobs <- idx
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		workers := min(googleConc, len(probeIndices))
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					ip := allResults[idx].IP
+					dialFn := func(dCtx context.Context, network, address string) (net.Conn, error) {
+						return proxyDialer(dCtx, ip, network, address)
+					}
+					med, jit, pLoss, okCnt := probeGoogleMultiRound(
+						ctx, dialFn, googleURL, googleRounds, 5*time.Second, roundDelay, insecureSkip,
+					)
+					allResults[idx].ProxyTested = true
+					allResults[idx].GoogleLatencyMs = med
+					allResults[idx].GoogleJitterMs = jit
+					allResults[idx].ProxyLossRate = pLoss
+					if okCnt > 0 {
+						gem := checkGemini(ctx, dialFn, geminiURL, insecureSkip)
+						allResults[idx].GeminiChecked = true
+						allResults[idx].GeminiStatus = gem.Status
+						allResults[idx].GeminiRegion = gem.Region
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	m.mu.RLock()
+	for i := range allResults {
+		m.enrichResultLocked(&allResults[i])
+		allResults[i].Score = computeScore(allResults[i])
+	}
+	m.mu.RUnlock()
+
+	sortResultsByScore(allResults)
+
+	finalResults := selectDiverseResults(allResults, topCount, max(3, topCount/3))
 
 	stage1OK := make(map[string]bool, len(stage1))
 	for _, r := range stage1 {
 		stage1OK[r.IP] = true
 	}
+	testedSet := make(map[string]bool, len(samples))
+	for _, ip := range samples {
+		testedSet[ip] = true
+	}
 
 	m.mu.Lock()
 	oldIP := m.currentIP
+	m.updatePoolLocked(allResults, testedSet, now)
+	for i := range finalResults {
+		if _, ok := m.pool[finalResults[i].IP]; ok {
+			finalResults[i].FromPool = true
+		}
+	}
 	m.candidates = finalResults
 	m.testedCount = len(samples)
 	m.lastUpdated = &nowISO
 	m.lastError = ""
 	m.scanning = false
+	m.scanPhase = ""
 
 	if len(finalResults) > 0 {
 		if m.manualOverride && m.currentIP != "" && stage1OK[m.currentIP] {
@@ -746,12 +979,61 @@ func (m *Manager) runScan(ctx context.Context) {
 				break
 			}
 		}
-		log.Printf("[cfip] scan complete (%d/%d reachable): selected=%s (%dms, colo=%s, loc=%s, cidr=%s)",
-			len(stage1), len(samples), best.IP, best.LatencyMs, best.Colo, best.Location, best.CIDR)
+		log.Printf("[cfip] scan complete (%d/%d reachable, pool=%d): selected=%s (edge=%dms, google=%dms±%dms, gemini=%s/%s, colo=%s)",
+			len(stage1), len(samples), len(m.pool), best.IP, best.LatencyMs, best.GoogleLatencyMs, best.GoogleJitterMs, best.GeminiStatus, best.GeminiRegion, best.Colo)
 	}
 	if oldIP != newIP && newIP != "" && cb != nil {
 		go cb(oldIP, newIP)
 	}
+}
+
+func computeScore(r IPResult) float64 {
+	if r.ProxyTested {
+		if r.ProxyLossRate >= 1.0 {
+			return 5000.0 + float64(r.LatencyMs)
+		}
+		score := float64(r.GoogleLatencyMs) +
+			float64(r.GoogleJitterMs)*0.5 +
+			r.ProxyLossRate*2500.0 +
+			r.LossRate*800.0 +
+			float64(r.LatencyMs)*0.15
+		if r.GeminiChecked {
+			switch r.GeminiStatus {
+			case "available":
+				score -= 40.0
+			case "restricted":
+				score += 1500.0
+			case "blocked":
+				score += 2000.0
+			}
+		} else if r.GeminiSafe == "restricted" {
+			score += 800.0
+		}
+		return score
+	}
+	score := float64(r.LatencyMs) + r.LossRate*1500.0 + 300.0
+	if r.GeminiSafe == "restricted" {
+		score += 800.0
+	}
+	return score
+}
+
+func sortResultsByScore(items []IPResult) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Score != items[j].Score {
+			return items[i].Score < items[j].Score
+		}
+		if items[i].ProxyLossRate != items[j].ProxyLossRate {
+			return items[i].ProxyLossRate < items[j].ProxyLossRate
+		}
+		if items[i].LossRate != items[j].LossRate {
+			return items[i].LossRate < items[j].LossRate
+		}
+		if items[i].LatencyMs != items[j].LatencyMs {
+			return items[i].LatencyMs < items[j].LatencyMs
+		}
+		return items[i].IP < items[j].IP
+	})
 }
 
 func slash24Key(ipStr string) string {
@@ -766,7 +1048,7 @@ func slash24Key(ipStr string) string {
 	return fmt.Sprintf("%d.%d.%d", ip4[0], ip4[1], ip4[2])
 }
 
-func selectDiverseResults(sorted []IPResult, limit, maxPerCIDR, maxCrowded int) []IPResult {
+func selectDiverseResults(sorted []IPResult, limit, maxPerCIDR int) []IPResult {
 	if limit <= 0 || len(sorted) == 0 {
 		return nil
 	}
@@ -780,13 +1062,9 @@ func selectDiverseResults(sorted []IPResult, limit, maxPerCIDR, maxCrowded int) 
 	usedIP := make(map[string]bool, limit)
 	usedSlash24 := make(map[string]bool, limit)
 	cidrCounts := make(map[string]int, 16)
-	crowdedCount := 0
 
-	canAdd := func(r IPResult, enforceCIDR, enforceCrowded, enforceSlash24 bool) bool {
+	canAdd := func(r IPResult, enforceCIDR, enforceSlash24 bool) bool {
 		if usedIP[r.IP] {
-			return false
-		}
-		if enforceCrowded && r.Crowded && crowdedCount >= maxCrowded {
 			return false
 		}
 		if enforceCIDR && r.CIDR != "" && cidrCounts[r.CIDR] >= maxPerCIDR {
@@ -806,99 +1084,62 @@ func selectDiverseResults(sorted []IPResult, limit, maxPerCIDR, maxCrowded int) 
 		if r.CIDR != "" {
 			cidrCounts[r.CIDR]++
 		}
-		if r.Crowded {
-			crowdedCount++
-		}
 		if s24 := slash24Key(r.IP); s24 != "" {
 			usedSlash24[s24] = true
 		}
 	}
 
-	// Pass 1a: Best IP per distinct Colo (preferring non-crowded within the same Colo).
-	bestNonCrowdedByColo := make(map[string]IPResult)
-	firstByColo := make(map[string]IPResult)
-	coloOrder := make([]string, 0, 16)
+	// Pass 1a: Best IP per distinct Colo.
+	seenColo := make(map[string]bool)
 	for _, r := range sorted {
-		if r.Colo == "" {
-			continue
-		}
-		if _, seen := firstByColo[r.Colo]; !seen {
-			firstByColo[r.Colo] = r
-			coloOrder = append(coloOrder, r.Colo)
-		}
-		if !r.Crowded {
-			if _, seen := bestNonCrowdedByColo[r.Colo]; !seen {
-				bestNonCrowdedByColo[r.Colo] = r
-			}
-		}
-	}
-	for _, colo := range coloOrder {
 		if len(selected) >= limit {
 			break
 		}
-		pick := firstByColo[colo]
-		if nc, ok := bestNonCrowdedByColo[colo]; ok {
-			pick = nc
+		if r.Colo == "" || seenColo[r.Colo] {
+			continue
 		}
-		if canAdd(pick, true, true, false) {
-			add(pick)
-		}
-	}
-
-	// Pass 1b: Best IP per distinct CIDR (preferring non-crowded CIDRs first).
-	for _, wantCrowded := range []bool{false, true} {
-		for _, r := range sorted {
-			if len(selected) >= limit {
-				break
-			}
-			if r.Crowded != wantCrowded || r.CIDR == "" || cidrCounts[r.CIDR] > 0 {
-				continue
-			}
-			if canAdd(r, true, true, false) {
-				add(r)
-			}
+		seenColo[r.Colo] = true
+		if canAdd(r, true, false) {
+			add(r)
 		}
 	}
 
-	// Pass 2: Fill remaining slots respecting per-CIDR cap, crowded cap, and distinct /24 prefixes.
+	// Pass 1b: Best IP per distinct CIDR.
+	for _, r := range sorted {
+		if len(selected) >= limit {
+			break
+		}
+		if r.CIDR == "" || cidrCounts[r.CIDR] > 0 {
+			continue
+		}
+		if canAdd(r, true, false) {
+			add(r)
+		}
+	}
+
+	// Pass 2: Fill remaining slots respecting per-CIDR cap and distinct /24 prefixes.
 	for _, enforceS24 := range []bool{true, false} {
 		for _, r := range sorted {
 			if len(selected) >= limit {
 				break
 			}
-			if canAdd(r, true, true, enforceS24) {
+			if canAdd(r, true, enforceS24) {
 				add(r)
 			}
 		}
 	}
 
-	// Pass 3: Relax crowded cap, then relax per-CIDR cap if still under limit.
+	// Pass 3: Relax per-CIDR cap if still under limit.
 	for _, r := range sorted {
 		if len(selected) >= limit {
 			break
 		}
-		if canAdd(r, true, false, false) {
-			add(r)
-		}
-	}
-	for _, r := range sorted {
-		if len(selected) >= limit {
-			break
-		}
-		if canAdd(r, false, false, false) {
+		if canAdd(r, false, false) {
 			add(r)
 		}
 	}
 
-	sort.Slice(selected, func(i, j int) bool {
-		if selected[i].LossRate != selected[j].LossRate {
-			return selected[i].LossRate < selected[j].LossRate
-		}
-		if selected[i].LatencyMs != selected[j].LatencyMs {
-			return selected[i].LatencyMs < selected[j].LatencyMs
-		}
-		return selected[i].IP < selected[j].IP
-	})
+	sortResultsByScore(selected)
 	return selected
 }
 
@@ -906,49 +1147,143 @@ func pickBestAutoIP(results []IPResult) string {
 	if len(results) == 0 {
 		return ""
 	}
-	minLoss := results[0].LossRate
+	var usable []IPResult
 	for _, r := range results {
-		if r.LossRate < minLoss {
-			minLoss = r.LossRate
+		if r.ProxyTested && r.ProxyLossRate >= 1.0 {
+			continue
 		}
+		usable = append(usable, r)
 	}
-
-	var bestLoss []IPResult
-	for _, r := range results {
-		if r.LossRate == minLoss {
-			bestLoss = append(bestLoss, r)
-		}
-	}
-	if len(bestLoss) == 0 {
-		return results[0].IP
+	if len(usable) == 0 {
+		usable = results
 	}
 
 	var nonRestricted []IPResult
-	for _, r := range bestLoss {
+	for _, r := range usable {
 		if r.GeminiSafe != "restricted" {
 			nonRestricted = append(nonRestricted, r)
 		}
 	}
-	pool := bestLoss
+	pool := usable
 	if len(nonRestricted) > 0 {
 		pool = nonRestricted
 	}
 
-	fastest := pool[0]
+	best := pool[0]
 	for _, r := range pool[1:] {
-		if r.LatencyMs < fastest.LatencyMs {
-			fastest = r
+		if r.Score < best.Score {
+			best = r
 		}
 	}
-	if !fastest.Crowded {
-		return fastest.IP
+	return best.IP
+}
+
+func (m *Manager) updatePoolLocked(results []IPResult, testedSet map[string]bool, now time.Time) {
+	if m.pool == nil {
+		m.pool = make(map[string]*PoolEntry)
 	}
-	for _, r := range pool {
-		if !r.Crowded && r.LatencyMs <= fastest.LatencyMs+60 {
-			return r.IP
+	nowISO := now.Format(time.RFC3339)
+	const ewmaAlpha = 0.6
+
+	healthySeen := make(map[string]bool, len(results))
+	for _, r := range results {
+		healthy := r.LossRate < 1.0 && (!r.ProxyTested || r.ProxyLossRate < 1.0)
+		if !healthy {
+			continue
+		}
+		healthySeen[r.IP] = true
+		if entry, exists := m.pool[r.IP]; exists {
+			entry.CIDR = r.CIDR
+			entry.Colo = r.Colo
+			entry.CountryCode = r.CountryCode
+			entry.Location = r.Location
+			entry.LatencyMs = r.LatencyMs
+			if r.ProxyTested {
+				entry.GoogleLatencyMs = r.GoogleLatencyMs
+				entry.GoogleJitterMs = r.GoogleJitterMs
+				entry.ProxyLossRate = r.ProxyLossRate
+				entry.ProxyTested = true
+			}
+			if r.GeminiChecked {
+				entry.GeminiStatus = r.GeminiStatus
+				entry.GeminiRegion = r.GeminiRegion
+				entry.GeminiChecked = true
+			}
+			entry.GeminiSafe = r.GeminiSafe
+			if entry.Score > 0 {
+				entry.Score = ewmaAlpha*r.Score + (1.0-ewmaAlpha)*entry.Score
+			} else {
+				entry.Score = r.Score
+			}
+			entry.SuccessCount++
+			entry.ConsecutiveFails = 0
+			entry.LastTestedAt = nowISO
+			entry.LastGoodAt = nowISO
+		} else {
+			m.pool[r.IP] = &PoolEntry{
+				IP:              r.IP,
+				CIDR:            r.CIDR,
+				Colo:            r.Colo,
+				CountryCode:     r.CountryCode,
+				Location:        r.Location,
+				Score:           r.Score,
+				LatencyMs:       r.LatencyMs,
+				GoogleLatencyMs: r.GoogleLatencyMs,
+				GoogleJitterMs:  r.GoogleJitterMs,
+				ProxyLossRate:   r.ProxyLossRate,
+				GeminiStatus:    r.GeminiStatus,
+				GeminiRegion:    r.GeminiRegion,
+				GeminiSafe:      r.GeminiSafe,
+				GeminiChecked:   r.GeminiChecked,
+				ProxyTested:     r.ProxyTested,
+				SuccessCount:    1,
+				LastTestedAt:    nowISO,
+				LastGoodAt:      nowISO,
+			}
 		}
 	}
-	return fastest.IP
+
+	const maxPoolAge = 7 * 24 * time.Hour
+	for ip, entry := range m.pool {
+		if testedSet[ip] && !healthySeen[ip] {
+			entry.ConsecutiveFails++
+			entry.Score += 400
+			entry.LastTestedAt = nowISO
+		}
+		if ip == m.currentIP {
+			continue
+		}
+		if entry.ConsecutiveFails >= 3 {
+			delete(m.pool, ip)
+			continue
+		}
+		if ts, err := time.Parse(time.RFC3339, entry.LastGoodAt); err == nil && now.Sub(ts) > maxPoolAge {
+			delete(m.pool, ip)
+		}
+	}
+
+	maxSize := m.opts.PoolMaxSize
+	if maxSize <= 0 {
+		maxSize = 64
+	}
+	if len(m.pool) > maxSize {
+		entries := make([]*PoolEntry, 0, len(m.pool))
+		for _, e := range m.pool {
+			entries = append(entries, e)
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].IP == m.currentIP {
+				return true
+			}
+			if entries[j].IP == m.currentIP {
+				return false
+			}
+			return entries[i].Score < entries[j].Score
+		})
+		for i := maxSize; i < len(entries); i++ {
+			delete(m.pool, entries[i].IP)
+		}
+	}
 }
 
 func (m *Manager) probeBatch(ctx context.Context, ips []string) []IPResult {
@@ -1081,19 +1416,28 @@ func extractTraceField(body, key string) string {
 	return ""
 }
 
-func (m *Manager) sampleCandidateIPs() []string {
+func (m *Manager) sampleCandidateIPs(poolOnly bool) ([]string, map[string]bool) {
 	m.mu.RLock()
 	sampleCount := m.opts.SampleCount
 	if sampleCount <= 0 {
 		sampleCount = 208
 	}
 	currentIP := m.currentIP
+	poolEntries := make([]*PoolEntry, 0, len(m.pool))
+	for _, e := range m.pool {
+		poolEntries = append(poolEntries, e)
+	}
 	prevCands := make([]IPResult, len(m.candidates))
 	copy(prevCands, m.candidates)
 	scanCIDRs := make([]*net.IPNet, len(m.scanCIDRs))
 	copy(scanCIDRs, m.scanCIDRs)
 	m.mu.RUnlock()
 
+	sort.Slice(poolEntries, func(i, j int) bool {
+		return poolEntries[i].Score < poolEntries[j].Score
+	})
+
+	poolSet := make(map[string]bool, len(poolEntries)+1)
 	seen := make(map[string]struct{}, sampleCount+16)
 	seenSlash24 := make(map[string]struct{}, sampleCount+16)
 	out := make([]string, 0, sampleCount+16)
@@ -1116,29 +1460,75 @@ func (m *Manager) sampleCandidateIPs() []string {
 	if currentIP != "" {
 		addIP(currentIP)
 	}
-	seededCIDR := make(map[string]bool)
-	for _, c := range prevCands {
-		if len(out) >= sampleCount {
+	for _, e := range poolEntries {
+		poolSet[e.IP] = true
+		if len(out) >= sampleCount && !poolOnly {
 			break
 		}
-		cidr := c.CIDR
-		if cidr == "" {
-			cidr = m.MatchCIDR(c.IP)
-		}
-		if cidr != "" && seededCIDR[cidr] {
-			continue
-		}
-		if addIP(c.IP) && cidr != "" {
-			seededCIDR[cidr] = true
+		addIP(e.IP)
+	}
+	if poolOnly && len(out) > 0 {
+		return out, poolSet
+	}
+
+	// If pool is empty (fresh start), seed from previous candidates if any.
+	if len(poolEntries) == 0 {
+		for _, c := range prevCands {
+			if len(out) >= sampleCount {
+				break
+			}
+			addIP(c.IP)
 		}
 	}
 
 	if len(scanCIDRs) == 0 {
-		return out
+		return out, poolSet
 	}
 
-	// Shuffle CIDR order each scan, then sample uniformly round-robin across ALL CIDRs
-	// while preferring distinct /24 subnets so 104.x ranges never crowd out other blocks.
+	// 25% of remaining sample budget: /24 neighborhood exploration around top pool & Asia-Pacific IPs.
+	remaining := sampleCount - len(out)
+	if remaining > 0 && len(poolEntries) > 0 {
+		neighborBudget := remaining / 4
+		var seedPrefixes []string
+		seenPrefix := make(map[string]bool)
+		// Prioritize Asia-Pacific pool entries first, then top-scored pool entries.
+		for _, wantAPAC := range []bool{true, false} {
+			for _, e := range poolEntries {
+				if wantAPAC && !IsAsiaPacificCountry(e.CountryCode) {
+					continue
+				}
+				if s24 := slash24Key(e.IP); s24 != "" && !seenPrefix[s24] {
+					seenPrefix[s24] = true
+					seedPrefixes = append(seedPrefixes, s24)
+					if len(seedPrefixes) >= 12 {
+						break
+					}
+				}
+			}
+			if len(seedPrefixes) >= 12 {
+				break
+			}
+		}
+		if len(seedPrefixes) > 0 && neighborBudget > 0 {
+			addedNeighbor := 0
+			for round := 0; addedNeighbor < neighborBudget && round < 4; round++ {
+				for _, prefix := range seedPrefixes {
+					if addedNeighbor >= neighborBudget || len(out) >= sampleCount {
+						break
+					}
+					for attempt := 0; attempt < 6; attempt++ {
+						ip := fmt.Sprintf("%s.%d", prefix, 1+rand.IntN(254))
+						if _, dup := seen[ip]; !dup && addIP(ip) {
+							addedNeighbor++
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 75% of remaining budget: uniform round-robin exploration across all scanCIDRs.
 	rand.Shuffle(len(scanCIDRs), func(i, j int) {
 		scanCIDRs[i], scanCIDRs[j] = scanCIDRs[j], scanCIDRs[i]
 	})
@@ -1175,7 +1565,7 @@ func (m *Manager) sampleCandidateIPs() []string {
 			break
 		}
 	}
-	return out
+	return out, poolSet
 }
 
 func randomUsableIP(n *net.IPNet) string {
@@ -1234,6 +1624,46 @@ func (m *Manager) loadCache() {
 	m.lastUpdated = st.LastUpdated
 	m.testedCount = st.TestedCount
 	m.candidates = st.Candidates
+	if m.pool == nil {
+		m.pool = make(map[string]*PoolEntry)
+	}
+	if len(st.Pool) > 0 {
+		for i := range st.Pool {
+			e := st.Pool[i]
+			if e.IP != "" {
+				cp := e
+				m.pool[e.IP] = &cp
+			}
+		}
+	} else if len(st.Candidates) > 0 {
+		nowISO := time.Now().UTC().Format(time.RFC3339)
+		for _, c := range st.Candidates {
+			if c.IP == "" {
+				continue
+			}
+			score := c.Score
+			if score == 0 {
+				score = computeScore(c)
+			}
+			lastAt := c.TestedAt
+			if lastAt == "" {
+				lastAt = nowISO
+			}
+			m.pool[c.IP] = &PoolEntry{
+				IP:           c.IP,
+				CIDR:         c.CIDR,
+				Colo:         c.Colo,
+				CountryCode:  c.CountryCode,
+				Location:     c.Location,
+				Score:        score,
+				LatencyMs:    c.LatencyMs,
+				GeminiSafe:   c.GeminiSafe,
+				SuccessCount: 1,
+				LastTestedAt: lastAt,
+				LastGoodAt:   lastAt,
+			}
+		}
+	}
 	for i := range m.candidates {
 		m.enrichResultLocked(&m.candidates[i])
 	}
@@ -1244,6 +1674,13 @@ func (m *Manager) saveCacheLocked() error {
 	if m.opts.CacheFile == "" {
 		return nil
 	}
+	poolSlice := make([]PoolEntry, 0, len(m.pool))
+	for _, e := range m.pool {
+		poolSlice = append(poolSlice, *e)
+	}
+	sort.Slice(poolSlice, func(i, j int) bool {
+		return poolSlice[i].Score < poolSlice[j].Score
+	})
 	st := persistedState{
 		TestHost:       m.opts.TestHost,
 		CurrentIP:      m.currentIP,
@@ -1251,6 +1688,7 @@ func (m *Manager) saveCacheLocked() error {
 		LastUpdated:    m.lastUpdated,
 		TestedCount:    m.testedCount,
 		Candidates:     m.candidates,
+		Pool:           poolSlice,
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {

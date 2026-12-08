@@ -291,10 +291,42 @@ func GeminiSafety(countryCode string) string {
 	return "unknown"
 }
 
-// IsCrowdedCIDR reports whether cidr belongs to the heavily-used 104.16.0.0/13 or 104.24.0.0/14 ranges.
-func IsCrowdedCIDR(cidr string) bool {
-	switch strings.TrimSpace(cidr) {
-	case "104.16.0.0/13", "104.24.0.0/14":
+var alpha3ToAlpha2 = map[string]string{
+	// Restricted regions
+	"CHN": "CN", "HKG": "HK", "MAC": "MO", "RUS": "RU", "BLR": "BY",
+	"IRN": "IR", "PRK": "KP", "SYR": "SY", "CUB": "CU",
+	// Common & Asia-Pacific / Europe / Americas
+	"DEU": "DE", "USA": "US", "JPN": "JP", "SGP": "SG", "KOR": "KR",
+	"TWN": "TW", "GBR": "GB", "NLD": "NL", "FRA": "FR", "CAN": "CA",
+	"AUS": "AU", "NZL": "NZ", "CHE": "CH", "SWE": "SE", "FIN": "FI",
+	"NOR": "NO", "DNK": "DK", "POL": "PL", "ITA": "IT", "ESP": "ES",
+	"AUT": "AT", "BEL": "BE", "IRL": "IE", "CZE": "CZ", "PRT": "PT",
+	"LUX": "LU", "HUN": "HU", "ROU": "RO", "BGR": "BG", "GRC": "GR",
+	"EST": "EE", "LVA": "LV", "LTU": "LT", "ISL": "IS", "HRV": "HR",
+	"SVK": "SK", "SRB": "RS", "CYP": "CY", "MYS": "MY", "THA": "TH",
+	"VNM": "VN", "PHL": "PH", "IDN": "ID", "IND": "IN", "LKA": "LK",
+	"NPL": "NP", "BGD": "BD", "PAK": "PK", "KHM": "KH", "LAO": "LA",
+	"MMR": "MM", "MNG": "MN", "GUM": "GU", "ARE": "AE", "QAT": "QA",
+	"BHR": "BH", "SAU": "SA", "OMN": "OM", "KWT": "KW", "JOR": "JO",
+	"ISR": "IL", "TUR": "TR", "BRA": "BR", "ARG": "AR", "CHL": "CL",
+	"COL": "CO", "PER": "PE", "MEX": "MX", "PAN": "PA", "CRI": "CR",
+	"ZAF": "ZA", "EGY": "EG", "KEN": "KE", "NGA": "NG", "MAR": "MA",
+}
+
+// Alpha3ToAlpha2 converts an ISO 3166-1 alpha-3 country code (as returned by Gemini SSR)
+// into an alpha-2 code, or returns "" if unknown.
+func Alpha3ToAlpha2(code string) string {
+	key := strings.ToUpper(strings.TrimSpace(code))
+	if len(key) == 2 {
+		return key
+	}
+	return alpha3ToAlpha2[key]
+}
+
+// IsAsiaPacificCountry reports whether an alpha-2 country code belongs to low-latency Asia-Pacific regions.
+func IsAsiaPacificCountry(cc string) bool {
+	switch strings.ToUpper(strings.TrimSpace(cc)) {
+	case "JP", "KR", "SG", "TW", "HK", "MO":
 		return true
 	default:
 		return false

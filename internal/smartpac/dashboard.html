@@ -509,7 +509,7 @@
       <div class="steps-grid">
         <div class="step-box"><span class="step-num">1</span><strong>添加代理节点：</strong>在下方粘贴您的 <code>vless://</code> 或 <code>hysteria2://</code> 节点链接。</div>
         <div class="step-box"><span class="step-num">2</span><strong>开启系统代理：</strong>打开右上角「系统 PAC 代理」开关，浏览器即自动接入智能分流。</div>
-        <div class="step-box"><span class="step-num">3</span><strong>按地区选优选 IP：</strong>若使用 Gemini 等风控严格服务，优先选择德国 / 日本 / 美国且非 104 热门网段的优选 IP。</div>
+        <div class="step-box"><span class="step-num">3</span><strong>按地区与实测选优选 IP：</strong>系统通过代理实测 Google 延迟与 Gemini 地区接口，自动沉淀可用好 IP 至缓存池并动态淘汰失效节点。</div>
       </div>
     </div>
 
@@ -531,10 +531,11 @@
       <div class="panel-head">
         <div>
           <h2 class="panel-title">Cloudflare 优选 IP 列表</h2>
-          <div class="panel-sub">全网段分散采样 + 归属地标注，帮助避开拥挤 104 段及受限地区（如香港）以降低 Gemini 风控概率</div>
+          <div class="panel-sub">全网段采样 + 精英缓存池邻域探索 + 代理实测 Google 速度与 Gemini 地区可用性</div>
         </div>
         <div class="row-actions">
-          <button class="btn btn-sm btn-primary" id="cfScanBtn">立即优选测速</button>
+          <button class="btn btn-sm" id="cfPoolScanBtn">快速复测缓存池</button>
+          <button class="btn btn-sm btn-primary" id="cfScanBtn">全网段优选测速</button>
           <button class="btn btn-sm" id="cfAutoBtn">恢复自动优选</button>
         </div>
       </div>
@@ -547,8 +548,8 @@
         <div class="toolbar-group">
           <div class="pill-group" id="cfFilterPills">
             <button class="pill-btn active" data-cf-filter="all">全部</button>
-            <button class="pill-btn" data-cf-filter="safe">仅 Gemini 安全地区</button>
-            <button class="pill-btn" data-cf-filter="non104">非 104 冷门段</button>
+            <button class="pill-btn" data-cf-filter="gemini">Gemini 可用</button>
+            <button class="pill-btn" data-cf-filter="pool">缓存池 IP</button>
           </div>
           <input id="cfSearch" type="search" placeholder="筛选 IP / 国家城市 / PoP / 网段..." style="width:230px">
         </div>
@@ -564,15 +565,14 @@
             <tr>
               <th>IP 地址</th>
               <th>归属地 / 节点 (PoP)</th>
-              <th>网段 / 热度</th>
-              <th>Gemini 风险</th>
-              <th>延迟</th>
-              <th>丢包</th>
+              <th>Gemini</th>
+              <th>Google 代理测速</th>
+              <th>边缘延迟 / 丢包</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody id="cfTableBody">
-            <tr><td colspan="7" class="muted">加载中...</td></tr>
+            <tr><td colspan="6" class="muted">加载中...</td></tr>
           </tbody>
         </table>
       </div>
@@ -813,10 +813,18 @@ function switchTab(tabName) {
   });
 }
 
-function geminiBadgeHTML(safety) {
-  if (safety === 'safe') return '<span class="badge b-green">较低 (可用地区)</span>';
-  if (safety === 'restricted') return '<span class="badge b-red">高风险 (受限区)</span>';
-  return '<span class="badge b-slate">未知</span>';
+function geminiBadgeHTML(c) {
+  if (c && c.geminiChecked) {
+    const reg = c.geminiRegion ? ' (' + esc(c.geminiRegion) + ')' : '';
+    if (c.geminiStatus === 'available') return '<span class="badge b-green">Gemini ✓' + reg + '</span>';
+    if (c.geminiStatus === 'restricted') return '<span class="badge b-red">Gemini 受限' + reg + '</span>';
+    if (c.geminiStatus === 'blocked') return '<span class="badge b-red">Gemini 拦截' + reg + '</span>';
+    return '<span class="badge b-slate">Gemini 未知</span>';
+  }
+  const safety = typeof c === 'string' ? c : (c && c.geminiSafe);
+  if (safety === 'safe') return '<span class="badge b-teal">地区可用(未实测)</span>';
+  if (safety === 'restricted') return '<span class="badge b-amber">地区受限</span>';
+  return '<span class="badge b-slate">未实测</span>';
 }
 
 function locationCellHTML(countryCode, location, colo) {
@@ -977,32 +985,43 @@ function renderCFIP() {
   const banner = document.getElementById('cfBanner');
   const tbody = document.getElementById('cfTableBody');
   const scanBtn = document.getElementById('cfScanBtn');
+  const poolScanBtn = document.getElementById('cfPoolScanBtn');
 
   if (!cf || !cf.enabled) {
     banner.innerHTML = '<div class="cf-banner-left"><span class="badge b-slate">已禁用</span><span class="muted">可在「系统与配置」中开启 Cloudflare 优选 IP</span></div>';
-    tbody.innerHTML = '<tr><td colspan="7" class="muted">Cloudflare 优选 IP 功能未启用</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="6" class="muted">Cloudflare 优选 IP 功能未启用</td></tr>';
     scanBtn.disabled = true;
+    poolScanBtn.disabled = true;
     return;
   }
 
   scanBtn.disabled = !!cf.scanning;
-  scanBtn.textContent = cf.scanning ? '测速扫描中...' : '立即优选测速';
+  poolScanBtn.disabled = !!cf.scanning || !cf.poolSize;
+  scanBtn.textContent = cf.scanning ? (cf.scanPhase === 'google' ? 'Google/Gemini 实测中...' : '边缘测速中...') : '全网段优选测速';
 
   const statusBadge = cf.scanning
-    ? '<span class="badge b-amber">扫描测速中</span>'
+    ? '<span class="badge b-amber">' + (cf.scanPhase === 'google' ? '代理实测中' : '边缘扫描中') + '</span>'
     : (cf.currentIP ? '<span class="badge b-green">已就绪</span>' : '<span class="badge b-red">暂无可用 IP</span>');
+
+  const curGeminiBadge = cf.currentGeminiChecked
+    ? (cf.currentGeminiStatus === 'available'
+        ? '<span class="badge b-green">Gemini ✓' + (cf.currentGeminiRegion ? ' ' + esc(cf.currentGeminiRegion) : '') + '</span> '
+        : '<span class="badge b-red">Gemini ' + esc(cf.currentGeminiStatus || '受限') + '</span> ')
+    : (cf.currentGeminiSafe === 'restricted' ? '<span class="badge b-red">Gemini受限区</span> ' : '');
 
   const curHtml = cf.currentIP
     ? '当前优选: <strong class="mono">' + esc(cf.currentIP) + '</strong> ' +
       locationCellHTML(cf.currentCountryCode, cf.currentLocation, cf.currentColo) + ' ' +
-      (typeof cf.currentLatencyMs === 'number' ? '<span class="badge b-blue mono">' + cf.currentLatencyMs + ' ms</span> ' : '') +
-      (cf.currentGeminiSafe === 'restricted' ? '<span class="badge b-red">Gemini受限区</span> ' : '') +
+      (typeof cf.currentGoogleLatencyMs === 'number' ? '<span class="badge b-blue mono">Google ' + cf.currentGoogleLatencyMs + ' ms</span> ' : '') +
+      (typeof cf.currentLatencyMs === 'number' ? '<span class="badge b-slate mono">边缘 ' + cf.currentLatencyMs + ' ms</span> ' : '') +
+      curGeminiBadge +
       (cf.manualOverride ? '<span class="badge b-amber">手动指定</span>' : '<span class="badge b-teal">自动优选</span>')
     : '<span class="muted">等待首次优选扫描...</span>';
 
   const metaParts = [];
   if (cf.testHost) metaParts.push('SNI: ' + cf.testHost);
-  if (cf.cidrCount) metaParts.push('覆盖 ' + cf.cidrCount + ' 个网段');
+  if (cf.poolSize) metaParts.push('缓存池: ' + cf.poolSize + ' IP');
+  if (cf.cidrCount) metaParts.push('覆盖 ' + cf.cidrCount + ' 网段');
   if (cf.testedCount) metaParts.push('采样 ' + cf.testedCount + ' IP');
   if (cf.lastUpdated) metaParts.push('更新: ' + fmtTime(cf.lastUpdated));
 
@@ -1014,37 +1033,57 @@ function renderCFIP() {
 
   const q = document.getElementById('cfSearch').value.trim().toLowerCase();
   const cands = (cf.candidates || []).filter(c => {
-    if (cfFilter === 'safe' && c.geminiSafe === 'restricted') return false;
-    if (cfFilter === 'non104' && (c.crowded || String(c.ip).startsWith('104.'))) return false;
+    if (cfFilter === 'gemini') {
+      if (c.geminiChecked) {
+        if (c.geminiStatus !== 'available') return false;
+      } else if (c.geminiSafe === 'restricted') {
+        return false;
+      }
+    }
+    if (cfFilter === 'pool' && !c.fromPool) return false;
     if (!q) return true;
-    const hay = [c.ip, c.colo, c.countryCode, c.location, c.cidr].join(' ').toLowerCase();
+    const hay = [c.ip, c.colo, c.countryCode, c.location, c.cidr, c.geminiRegion, c.geminiStatus].join(' ').toLowerCase();
     return hay.includes(q);
   });
 
   if (cands.length === 0) {
     const emptyMsg = (cf.candidates && cf.candidates.length > 0)
       ? '当前筛选条件下无匹配 IP，请切换筛选标签或清空搜索'
-      : (cf.scanning ? '正在全网段采样测速中，请稍候...' : '暂无优选候选 IP，点击右上角「立即优选测速」开始扫描');
-    tbody.innerHTML = '<tr><td colspan="7" class="muted">' + emptyMsg + '</td></tr>';
+      : (cf.scanning ? '正在全网段采样与代理实测中，请稍候...' : '暂无优选候选 IP，点击右上角「全网段优选测速」开始扫描');
+    tbody.innerHTML = '<tr><td colspan="6" class="muted">' + emptyMsg + '</td></tr>';
     return;
   }
 
   tbody.innerHTML = cands.map(c => {
     const isCur = c.ip === cf.currentIP;
     const lossPct = Math.round((c.lossRate || 0) * 100);
-    const cidrBadge = c.crowded
-      ? '<span class="badge b-amber">104热门段</span>'
-      : '<span class="badge b-teal">冷门分散段</span>';
     const lossBadge = lossPct === 0
       ? '<span class="badge b-green mono">0%</span>'
       : '<span class="badge b-amber mono">' + lossPct + '%</span>';
+    const poolBadge = c.fromPool ? ' <span class="badge b-teal">缓存池</span>' : '';
+
+    let googleCell = '<span class="muted">未测代理</span>';
+    if (c.proxyTested) {
+      const pLossPct = Math.round((c.proxyLossRate || 0) * 100);
+      if (pLossPct >= 100) {
+        googleCell = '<span class="badge b-red">代理超时 (100%)</span>';
+      } else {
+        const jitterTxt = typeof c.googleJitterMs === 'number' ? ' <span class="muted mono">±' + c.googleJitterMs + 'ms</span>' : '';
+        const pLossBadge = pLossPct === 0
+          ? ''
+          : ' <span class="badge b-amber mono">丢包' + pLossPct + '%</span>';
+        googleCell = '<span class="mono"><strong>' + c.googleLatencyMs + ' ms</strong></span>' + jitterTxt + pLossBadge;
+      }
+    }
+
     return '<tr class="' + (isCur ? 'is-active' : '') + '">' +
-      '<td class="mono"><strong>' + esc(c.ip) + '</strong></td>' +
+      '<td><strong class="mono">' + esc(c.ip) + '</strong>' + poolBadge +
+        (c.cidr ? '<div class="muted mono" style="font-size:11px">' + esc(c.cidr) + '</div>' : '') +
+      '</td>' +
       '<td>' + locationCellHTML(c.countryCode, c.location, c.colo) + '</td>' +
-      '<td><span class="mono muted">' + esc(c.cidr || '-') + '</span> ' + cidrBadge + '</td>' +
-      '<td>' + geminiBadgeHTML(c.geminiSafe) + '</td>' +
-      '<td class="mono"><strong>' + c.latencyMs + ' ms</strong></td>' +
-      '<td>' + lossBadge + '</td>' +
+      '<td>' + geminiBadgeHTML(c) + '</td>' +
+      '<td>' + googleCell + '</td>' +
+      '<td><span class="mono">' + c.latencyMs + ' ms</span> ' + lossBadge + '</td>' +
       '<td>' + (isCur
         ? '<span class="badge b-green">使用中</span>'
         : '<button class="btn btn-sm btn-primary" data-cf-select="' + esc(c.ip) + '">切换使用</button>') +
@@ -1242,8 +1281,16 @@ document.getElementById('nodesList').addEventListener('click', async e => {
 
 document.getElementById('cfScanBtn').addEventListener('click', async () => {
   try {
-    await api('/api/cfip/scan', {});
-    showToast('已启动全网段分散优选测速...');
+    await api('/api/cfip/scan', { mode: 'full' });
+    showToast('已启动全网段优选与代理实测...');
+    await refresh();
+  } catch (e) { showToast(e.message); }
+});
+
+document.getElementById('cfPoolScanBtn').addEventListener('click', async () => {
+  try {
+    await api('/api/cfip/scan', { mode: 'pool' });
+    showToast('已启动缓存池快速复测...');
     await refresh();
   } catch (e) { showToast(e.message); }
 });
