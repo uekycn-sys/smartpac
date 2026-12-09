@@ -22,7 +22,17 @@ func TestLoadOrDefaultAndSave(t *testing.T) {
 	if cfg.CFOptimize == nil || cfg.CFOptimize.SampleCount != 208 || cfg.CFOptimize.TopCount != 15 {
 		t.Fatalf("unexpected CF defaults: %+v", cfg.CFOptimize)
 	}
+	if !cfg.AutoSelectEnabled() {
+		t.Fatalf("expected AutoSelectEnabled default to be true")
+	}
+	if cfg.AutoSelect == nil || cfg.AutoSelect.ProbeIntervalSeconds != 30 || cfg.AutoSelect.ProbeTimeoutMs != 4000 || cfg.AutoSelect.FailoverTimeoutMs != 3500 || cfg.AutoSelect.ProbeTarget != "www.gstatic.com:80" {
+		t.Fatalf("unexpected AutoSelect defaults: %+v", cfg.AutoSelect)
+	}
 
+	disabled := false
+	cfg.AutoSelect.Enabled = &disabled
+	cfg.AutoSelect.ProbeIntervalSeconds = 45
+	cfg.AutoSelect.FailoverTimeoutMs = 2500
 	cfg.ActiveNode = "TestNode"
 	cfg.Nodes = []string{"direct://local#TestNode"}
 	if err := cfg.Save(cfgPath); err != nil {
@@ -38,5 +48,11 @@ func TestLoadOrDefaultAndSave(t *testing.T) {
 	}
 	if reloaded.ActiveNode != "TestNode" || len(reloaded.Nodes) != 1 || reloaded.Nodes[0] != "direct://local#TestNode" {
 		t.Fatalf("reloaded mismatch: %+v", reloaded)
+	}
+	if reloaded.AutoSelectEnabled() {
+		t.Fatalf("expected reloaded AutoSelectEnabled=false")
+	}
+	if reloaded.AutoSelect.ProbeIntervalSeconds != 45 || reloaded.AutoSelect.FailoverTimeoutMs != 2500 {
+		t.Fatalf("reloaded AutoSelect mismatch: %+v", reloaded.AutoSelect)
 	}
 }

@@ -669,3 +669,37 @@ func TestPickBestAutoIPStickiness(t *testing.T) {
 		t.Fatalf("expected immediate switch on restricted IP, got (%q, unhealthy=%v)", ip, unhealthy)
 	}
 }
+
+func TestGeminiPreferredIPsPriority(t *testing.T) {
+	m := NewManager(Options{
+		Enabled:   true,
+		CacheFile: t.TempDir() + "/cf.json",
+	})
+
+	m.mu.Lock()
+	m.currentIP = "104.16.0.1"
+	m.candidates = []IPResult{
+		{IP: "104.16.0.1", GeminiChecked: true, GeminiStatus: "available", GeminiSafe: "safe"},
+		{IP: "104.16.0.2", GeminiChecked: true, GeminiStatus: "restricted", GeminiSafe: "restricted"},
+		{IP: "104.16.0.3", GeminiChecked: false, GeminiSafe: ""},
+		{IP: "104.16.0.4", GeminiChecked: false, GeminiSafe: "safe"},
+		{IP: "104.16.0.5", GeminiChecked: true, GeminiStatus: "available", GeminiSafe: "safe"},
+	}
+	m.failedUntil["104.16.0.4"] = time.Now().Add(time.Minute) // cooled down
+	m.mu.Unlock()
+
+	got := m.GeminiPreferredIPs("104.16.0.1", 4)
+	want := []string{"104.16.0.5", "104.16.0.3", "104.16.0.2"}
+	if len(got) != len(want) {
+		t.Fatalf("GeminiPreferredIPs = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("GeminiPreferredIPs[%d] = %q, want %q (full: %v)", i, got[i], want[i], got)
+		}
+	}
+
+	if b := m.BackupIP("104.16.0.1"); b != "104.16.0.5" {
+		t.Fatalf("BackupIP = %q, want 104.16.0.5", b)
+	}
+}

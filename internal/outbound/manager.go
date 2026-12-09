@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,14 +29,21 @@ type ExitIPInfo struct {
 
 // NodeInfo describes a configured outbound node for display and API responses.
 type NodeInfo struct {
-	Name          string `json:"name"`
-	Protocol      string `json:"protocol"`
-	Address       string `json:"address"`
-	DialAddress   string `json:"dialAddress,omitempty"`
-	CFOptimized   bool   `json:"cfOptimized,omitempty"`
-	Active        bool   `json:"active"`
-	LastLatencyMs *int64 `json:"lastLatencyMs"`
-	LastError     string `json:"lastError,omitempty"`
+	Name             string   `json:"name"`
+	Protocol         string   `json:"protocol"`
+	Address          string   `json:"address"`
+	DialAddress      string   `json:"dialAddress,omitempty"`
+	CFOptimized      bool     `json:"cfOptimized,omitempty"`
+	Active           bool     `json:"active"`
+	LastLatencyMs    *int64   `json:"lastLatencyMs"`
+	LastError        string   `json:"lastError,omitempty"`
+	Score            float64  `json:"score,omitempty"`
+	SuccessRate      *float64 `json:"successRate,omitempty"`
+	AvgLatencyMs     *int64   `json:"avgLatencyMs,omitempty"`
+	JitterMs         *int64   `json:"jitterMs,omitempty"`
+	ConsecutiveFails int      `json:"consecutiveFails,omitempty"`
+	CooldownUntil    *string  `json:"cooldownUntil,omitempty"`
+	HealthState      string   `json:"healthState,omitempty"`
 }
 
 type managedNode struct {
@@ -43,6 +51,7 @@ type managedNode struct {
 	outbound      Outbound
 	lastLatencyMs *int64
 	lastError     string
+	health        nodeHealth
 }
 
 type trackedConn struct {
@@ -68,12 +77,26 @@ type Manager struct {
 	connMu        sync.Mutex
 	activeConns   map[*trackedConn]struct{}
 	connResetters []func()
+
+	cfProvider           CFIPFailoverProvider
+	autoSelect           AutoSelectOptions
+	networkHealth        string
+	probing              bool
+	lastProbeAt          time.Time
+	lastSwitchAt         time.Time
+	lastSwitchReason     string
+	lastUniversalProbeAt time.Time
+	failoverCount        atomic.Int64
+	autoOptsCh           chan struct{}
+	localNetCheck        func(ctx context.Context) bool
 }
 
 // NewManager creates an outbound Manager from a list of node URIs and an optional active node name.
 func NewManager(uris []string, activeName string) (*Manager, error) {
 	m := &Manager{
-		activeConns: make(map[*trackedConn]struct{}),
+		activeConns:   make(map[*trackedConn]struct{}),
+		networkHealth: "unknown",
+		autoOptsCh:    make(chan struct{}, 1),
 	}
 	for _, raw := range uris {
 		if strings.TrimSpace(raw) == "" {
@@ -155,6 +178,7 @@ func (m *Manager) AddURI(rawURI string) (NodeInfo, error) {
 	node := &managedNode{
 		name:     name,
 		outbound: ob,
+		health:   newNodeHealth(),
 	}
 	m.nodes = append(m.nodes, node)
 	if m.activeName == "" {
@@ -216,6 +240,8 @@ func (m *Manager) SelectAndCount(name string) (int, error) {
 			if m.activeName != name {
 				m.activeName = name
 				changed = true
+				m.lastSwitchAt = time.Now()
+				m.lastSwitchReason = "manual"
 				m.notifyChangeLocked()
 			}
 			break
@@ -335,12 +361,32 @@ func (m *Manager) List() []NodeInfo {
 
 func (m *Manager) toInfoLocked(n *managedNode) NodeInfo {
 	info := NodeInfo{
-		Name:          n.name,
-		Protocol:      n.outbound.Protocol(),
-		Address:       n.outbound.Address(),
-		Active:        n.name == m.activeName,
-		LastLatencyMs: n.lastLatencyMs,
-		LastError:     n.lastError,
+		Name:             n.name,
+		Protocol:         n.outbound.Protocol(),
+		Address:          n.outbound.Address(),
+		Active:           n.name == m.activeName,
+		LastLatencyMs:    n.lastLatencyMs,
+		LastError:        n.lastError,
+		ConsecutiveFails: n.health.consecutiveFails,
+		HealthState:      n.health.healthState,
+	}
+	if info.HealthState == "" {
+		info.HealthState = "unknown"
+	}
+	if n.health.hasSamples {
+		info.Score = n.health.score
+		sr := float64(int(n.health.successRate*1000+0.5)) / 1000
+		info.SuccessRate = &sr
+		if n.health.avgLatencyMs > 0 {
+			avg := n.health.avgLatencyMs
+			info.AvgLatencyMs = &avg
+			jit := n.health.jitterMs
+			info.JitterMs = &jit
+		}
+	}
+	if n.health.isInCooldown(time.Now()) {
+		cu := n.health.cooldownUntil.UTC().Format(time.RFC3339)
+		info.CooldownUntil = &cu
 	}
 	if dp, ok := n.outbound.(DialInfoProvider); ok {
 		info.DialAddress, info.CFOptimized = dp.DialInfo()
@@ -351,17 +397,70 @@ func (m *Manager) toInfoLocked(n *managedNode) NodeInfo {
 // ErrNoCFOutbound is returned when no configured outbound supports per-connection Cloudflare IP override.
 var ErrNoCFOutbound = errors.New("no cloudflare-capable outbound node configured")
 
-// DialContext dials target address through the currently active outbound.
+func (m *Manager) dialCandidateDirect(ctx context.Context, cand dialCandidate, network, address string) (net.Conn, error) {
+	if cand.overrideIP != "" {
+		if iod, ok := cand.node.outbound.(IPOverrideDialer); ok {
+			return iod.DialContextWithIP(ctx, network, address, cand.overrideIP)
+		}
+	}
+	return cand.node.outbound.DialContext(ctx, network, address)
+}
+
+// DialContext dials target address through the currently active outbound,
+// or performs seamless dial + first-exchange failover across healthy proxies/Gemini-preferred CF IPs when autoSelect is enabled.
 func (m *Manager) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	ob := m.Active()
-	if ob == nil {
-		return nil, fmt.Errorf("no outbound proxy node configured")
+	m.mu.RLock()
+	autoEnabled := m.autoSelect.Enabled
+	opts := m.autoSelect.withDefaults()
+	var candidates []dialCandidate
+	if autoEnabled {
+		candidates = m.buildDialCandidatesLocked(time.Now())
 	}
-	conn, err := ob.DialContext(ctx, network, address)
-	if err != nil {
-		return nil, err
+	m.mu.RUnlock()
+
+	if !autoEnabled || len(candidates) <= 1 {
+		ob := m.Active()
+		if ob == nil {
+			return nil, fmt.Errorf("no outbound proxy node configured")
+		}
+		conn, err := ob.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return m.trackConn(conn), nil
 	}
-	return m.trackConn(conn), nil
+
+	var failed []dialCandidate
+	var lastErr error
+	for i, cand := range candidates {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, opts.FailoverTimeout)
+		conn, err := m.dialCandidateDirect(attemptCtx, cand, network, address)
+		cancel()
+		if err != nil {
+			failed = append(failed, cand)
+			lastErr = err
+			continue
+		}
+
+		remaining := candidates[i+1:]
+		if len(remaining) == 0 {
+			m.recordFailoverOutcome(failed, &cand, 0)
+			return m.trackConn(conn), nil
+		}
+
+		fc := newFailoverConn(m, conn, cand, failed, remaining, address, opts.FailoverTimeout)
+		return m.trackConn(fc), nil
+	}
+
+	// All candidates failed at dial time (universal failure).
+	m.recordFailoverOutcome(failed, nil, 0)
+	if lastErr == nil {
+		lastErr = fmt.Errorf("all outbound proxy candidates failed")
+	}
+	return nil, lastErr
 }
 
 // DialWithCFIP dials target address through a Cloudflare-capable outbound using a specific cfIP override.
@@ -645,6 +744,7 @@ func (m *Manager) TestLatency(ctx context.Context, name, targetAddr string) (int
 	if err != nil {
 		m.mu.Lock()
 		targetNode.lastError = err.Error()
+		targetNode.health.recordFailure(time.Now())
 		m.mu.Unlock()
 		return 0, err
 	}
@@ -669,6 +769,7 @@ func (m *Manager) TestLatency(ctx context.Context, name, targetAddr string) (int
 	if writeErr != nil {
 		m.mu.Lock()
 		targetNode.lastError = writeErr.Error()
+		targetNode.health.recordFailure(time.Now())
 		m.mu.Unlock()
 		return 0, writeErr
 	}
@@ -680,6 +781,7 @@ func (m *Manager) TestLatency(ctx context.Context, name, targetAddr string) (int
 	m.mu.Lock()
 	targetNode.lastLatencyMs = &ms
 	targetNode.lastError = ""
+	targetNode.health.recordSuccess(ms, time.Now())
 	m.mu.Unlock()
 	return ms, nil
 }

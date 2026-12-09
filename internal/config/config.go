@@ -23,6 +23,15 @@ type CFOptimizeConfig struct {
 	CustomCIDRs            []string `json:"customCIDRs,omitempty"`
 }
 
+// AutoSelectConfig controls stability-first automatic proxy selection and seamless per-request failover.
+type AutoSelectConfig struct {
+	Enabled              *bool  `json:"enabled,omitempty"`
+	ProbeIntervalSeconds int    `json:"probeIntervalSeconds,omitempty"`
+	ProbeTimeoutMs       int    `json:"probeTimeoutMs,omitempty"`
+	FailoverTimeoutMs    int    `json:"failoverTimeoutMs,omitempty"`
+	ProbeTarget          string `json:"probeTarget,omitempty"`
+}
+
 // Config holds the runtime configuration for smartpac.
 type Config struct {
 	ProxyListen              string            `json:"proxyListen"`
@@ -48,6 +57,7 @@ type Config struct {
 	AuthUsername             string            `json:"authUsername,omitempty"`
 	AuthPassword             string            `json:"authPassword,omitempty"`
 	CFOptimize               *CFOptimizeConfig `json:"cfOptimize,omitempty"`
+	AutoSelect               *AutoSelectConfig `json:"autoSelect,omitempty"`
 }
 
 // CFOptimizeEnabled reports whether Cloudflare optimal IP selection is enabled (defaults to true).
@@ -56,6 +66,14 @@ func (c *Config) CFOptimizeEnabled() bool {
 		return true
 	}
 	return *c.CFOptimize.Enabled
+}
+
+// AutoSelectEnabled reports whether automatic proxy selection and failover is enabled (defaults to true).
+func (c *Config) AutoSelectEnabled() bool {
+	if c == nil || c.AutoSelect == nil || c.AutoSelect.Enabled == nil {
+		return true
+	}
+	return *c.AutoSelect.Enabled
 }
 
 // Default returns a Config populated with sensible defaults compatible with smart-pac.js.
@@ -305,6 +323,21 @@ func (c *Config) normalizeDefaults() {
 	}
 	if c.CFOptimize.CacheFile == "" {
 		c.CFOptimize.CacheFile = ".cf-optimal-ips.json"
+	}
+	if c.AutoSelect == nil {
+		c.AutoSelect = &AutoSelectConfig{}
+	}
+	if c.AutoSelect.ProbeIntervalSeconds <= 0 {
+		c.AutoSelect.ProbeIntervalSeconds = 30
+	}
+	if c.AutoSelect.ProbeTimeoutMs <= 0 {
+		c.AutoSelect.ProbeTimeoutMs = 4000
+	}
+	if c.AutoSelect.FailoverTimeoutMs <= 0 {
+		c.AutoSelect.FailoverTimeoutMs = 3500
+	}
+	if strings.TrimSpace(c.AutoSelect.ProbeTarget) == "" {
+		c.AutoSelect.ProbeTarget = "www.gstatic.com:80"
 	}
 }
 

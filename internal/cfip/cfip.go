@@ -497,28 +497,83 @@ func (m *Manager) CurrentIP() string {
 	return m.currentIP
 }
 
-// BackupIP returns the highest-scoring non-cooled-down candidate IP other than excludeIP,
-// preferring non-restricted Gemini regions. Returns "" if no suitable backup exists.
-func (m *Manager) BackupIP(excludeIP string) string {
+// geminiTier classifies a candidate IP into a 4-tier Gemini-first preference order:
+// 0 = verified Gemini available (GeminiChecked && GeminiStatus == "available")
+// 1 = inferred Gemini safe (!GeminiChecked && GeminiSafe == "safe")
+// 2 = other non-restricted (GeminiSafe != "restricted" && GeminiStatus != "restricted" && GeminiStatus != "blocked")
+// 3 = restricted/blocked fallback (last resort only)
+func geminiTier(c IPResult) int {
+	if c.GeminiChecked {
+		switch c.GeminiStatus {
+		case "available":
+			return 0
+		case "restricted", "blocked":
+			return 3
+		default:
+			if c.GeminiSafe == "restricted" {
+				return 3
+			}
+			return 2
+		}
+	}
+	if c.GeminiSafe == "restricted" {
+		return 3
+	}
+	if c.GeminiSafe == "safe" {
+		return 1
+	}
+	return 2
+}
+
+// GeminiPreferredIPs returns up to limit non-cooled-down candidate IPs other than excludeIP,
+// ordered strictly by Gemini support tier (verified available > inferred safe > non-restricted > fallback)
+// while preserving candidate score ordering within each tier.
+func (m *Manager) GeminiPreferredIPs(excludeIP string, limit int) []string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if !m.opts.Enabled {
-		return ""
+		return nil
 	}
-	now := time.Now()
+	return m.geminiPreferredIPsLocked(excludeIP, limit, time.Now())
+}
+
+func (m *Manager) geminiPreferredIPsLocked(excludeIP string, limit int, now time.Time) []string {
+	if limit <= 0 {
+		limit = 4
+	}
 	isCooledDown := func(ip string) bool {
 		until, ok := m.failedUntil[ip]
 		return !ok || !now.Before(until)
 	}
-	for _, c := range m.candidates {
-		if c.IP != "" && c.IP != excludeIP && c.GeminiSafe != "restricted" && isCooledDown(c.IP) {
-			return c.IP
+
+	var out []string
+	seen := make(map[string]struct{})
+	for tier := 0; tier <= 3 && len(out) < limit; tier++ {
+		for _, c := range m.candidates {
+			if c.IP == "" || c.IP == excludeIP || !isCooledDown(c.IP) {
+				continue
+			}
+			if _, dup := seen[c.IP]; dup {
+				continue
+			}
+			if geminiTier(c) == tier {
+				seen[c.IP] = struct{}{}
+				out = append(out, c.IP)
+				if len(out) >= limit {
+					break
+				}
+			}
 		}
 	}
-	for _, c := range m.candidates {
-		if c.IP != "" && c.IP != excludeIP && isCooledDown(c.IP) {
-			return c.IP
-		}
+	return out
+}
+
+// BackupIP returns the highest-scoring non-cooled-down candidate IP other than excludeIP,
+// preferring Gemini-available and non-restricted Gemini regions. Returns "" if no suitable backup exists.
+func (m *Manager) BackupIP(excludeIP string) string {
+	ips := m.GeminiPreferredIPs(excludeIP, 1)
+	if len(ips) > 0 {
+		return ips[0]
 	}
 	return ""
 }
@@ -684,29 +739,12 @@ func (m *Manager) ReportFailure(ip string) {
 			}
 		}
 
-		isCooledDown := func(candIP string) bool {
-			until, ok := m.failedUntil[candIP]
-			return !ok || !now.Before(until)
-		}
-
-		// Rotate to the best remaining candidate IP:
-		// 1) non-restricted & not cooled down
-		// 2) any non-cooled-down candidate
-		// 3) if all candidates are cooled down, trigger rescan and pick earliest cooldown expiry
+		// Rotate to the best remaining candidate IP using 4-tier Gemini-first priority:
+		// 1) verified Gemini available > inferred safe > non-restricted > restricted fallback
+		// 2) if all candidates are cooled down, trigger rescan and pick earliest cooldown expiry
 		nextIP := ""
-		for _, cand := range m.candidates {
-			if cand.IP != oldIP && cand.GeminiSafe != "restricted" && isCooledDown(cand.IP) {
-				nextIP = cand.IP
-				break
-			}
-		}
-		if nextIP == "" {
-			for _, cand := range m.candidates {
-				if cand.IP != oldIP && isCooledDown(cand.IP) {
-					nextIP = cand.IP
-					break
-				}
-			}
+		if preferred := m.geminiPreferredIPsLocked(oldIP, 1, now); len(preferred) > 0 {
+			nextIP = preferred[0]
 		}
 		if nextIP == "" {
 			var earliest time.Time

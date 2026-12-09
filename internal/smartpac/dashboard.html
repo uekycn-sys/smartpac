@@ -517,8 +517,21 @@
       <div class="panel-head">
         <div>
           <h2 class="panel-title">出站代理节点</h2>
-          <div class="panel-sub">支持 VLESS (WS+TLS+CF优选) 与 Hysteria2，切换节点会自动清理旧连接</div>
+          <div class="panel-sub">支持 VLESS (WS+TLS+CF优选) 与 Hysteria2；开启自动优选后按稳定率评分并支持跨节点/Gemini 优选 IP 无感切换</div>
         </div>
+        <div class="row-actions">
+          <label class="quick-switch" title="开启后以稳定率优先自动优选代理，并在请求失败时无感切换至备用代理或 Gemini 优选 IP">
+            <span class="switch">
+              <input type="checkbox" id="toggleAutoSelect">
+              <span class="slider"></span>
+            </span>
+            <span>自动优选代理</span>
+          </label>
+          <button class="btn btn-sm" id="probeAllNodesBtn">检测全部节点</button>
+        </div>
+      </div>
+      <div id="autoSelectBanner" class="cf-banner">
+        <div class="cf-banner-left muted">加载中...</div>
       </div>
       <div id="nodesList" class="muted">加载中...</div>
       <div class="add-box">
@@ -671,6 +684,31 @@
           <div class="panel-sub mono" id="configPathDisplay">-</div>
         </div>
         <span class="badge b-blue">免配置文件模式已启用</span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">自动优选代理参数</h2>
+          <div class="panel-sub">稳定率优先评分与请求级无感故障切换参数，保存后立即生效</div>
+        </div>
+      </div>
+      <div class="settings-grid">
+        <div class="field">
+          <label>启用自动优选代理</label>
+          <label style="display:flex;align-items:center;gap:8px;color:var(--text);cursor:pointer;padding:6px 0">
+            <input type="checkbox" id="cfgAutoSelectEnabled" style="width:auto"> 自动切换稳定代理与请求级无感容灾
+          </label>
+        </div>
+        <div class="field">
+          <label for="cfgAutoSelectProbeInterval">后台健康探测间隔 (秒)</label>
+          <input type="number" id="cfgAutoSelectProbeInterval" min="10" max="600">
+        </div>
+        <div class="field">
+          <label for="cfgAutoSelectFailoverMs">单请求切换超时 (ms)</label>
+          <input type="number" id="cfgAutoSelectFailoverMs" min="800" max="15000">
+        </div>
       </div>
     </div>
 
@@ -942,7 +980,52 @@ function renderSystemToggles() {
   document.getElementById('configPathDisplay').textContent = (cfg && cfg.configPath) || '内存默认配置';
 }
 
+function renderAutoSelectBanner() {
+  const as = currentState && currentState.autoSelect;
+  const toggle = document.getElementById('toggleAutoSelect');
+  const probeBtn = document.getElementById('probeAllNodesBtn');
+  const banner = document.getElementById('autoSelectBanner');
+  if (!banner) return;
+
+  if (!as) {
+    if (toggle) toggle.checked = false;
+    banner.innerHTML = '<div class="cf-banner-left muted">自动优选状态暂不可用</div>';
+    return;
+  }
+  if (toggle) toggle.checked = !!as.enabled;
+  if (probeBtn) {
+    probeBtn.disabled = !!as.probing;
+    probeBtn.textContent = as.probing ? '探测中...' : '检测全部节点';
+  }
+
+  let netBadge = '<span class="badge b-slate">状态未知</span>';
+  if (!as.enabled) {
+    netBadge = '<span class="badge b-slate">手动模式</span>';
+  } else if (as.networkHealth === 'ok') {
+    netBadge = '<span class="badge b-green">网络正常</span>';
+  } else if (as.networkHealth === 'local_offline') {
+    netBadge = '<span class="badge b-amber">本地网络异常（已保护节点评分）</span>';
+  } else if (as.networkHealth === 'all_proxies_down') {
+    netBadge = '<span class="badge b-red">全部代理不可用（持续软重试中）</span>';
+  }
+
+  const activeTxt = as.activeNode
+    ? '当前主节点: <strong>' + esc(as.activeNode) + '</strong>' +
+      (as.activeScore > 0 ? ' <span class="badge b-blue mono">评分 ' + as.activeScore.toFixed(1) + '</span>' : '')
+    : '<span class="muted">暂无可用主节点</span>';
+
+  const metaParts = [];
+  metaParts.push('无感切换: ' + (as.failoverCount || 0) + ' 次');
+  if (as.lastSwitchAt) metaParts.push('最近切换: ' + fmtTime(as.lastSwitchAt) + (as.lastSwitchReason ? ' (' + as.lastSwitchReason + ')' : ''));
+  if (as.lastProbeAt) metaParts.push('最近探测: ' + fmtTime(as.lastProbeAt));
+
+  banner.innerHTML =
+    '<div class="cf-banner-left">' + netBadge + ' ' + activeTxt + '</div>' +
+    '<div class="muted" style="font-size:12px">' + esc(metaParts.join(' · ')) + '</div>';
+}
+
 function renderNodes() {
+  renderAutoSelectBanner();
   const nodes = (currentState && currentState.outbounds) || [];
   document.getElementById('onboardingCard').classList.toggle('hidden', nodes.length > 0);
 
@@ -953,9 +1036,36 @@ function renderNodes() {
   }
   container.innerHTML = nodes.map(n => {
     const activeBadge = n.active ? '<span class="badge b-green">当前使用</span>' : '';
-    const lat = typeof n.lastLatencyMs === 'number'
-      ? '<span class="badge b-blue mono">' + n.lastLatencyMs + ' ms</span>'
-      : (n.lastError ? '<span class="badge b-red">' + esc(n.lastError) + '</span>' : '');
+    let healthBadge = '';
+    if (n.healthState === 'cooldown') {
+      let remTxt = '';
+      if (n.cooldownUntil) {
+        const sec = Math.max(1, Math.ceil((new Date(n.cooldownUntil).getTime() - Date.now()) / 1000));
+        remTxt = ' ' + sec + 's';
+      }
+      healthBadge = '<span class="badge b-red">冷却中' + remTxt + '</span>';
+    } else if (n.healthState === 'degraded') {
+      healthBadge = '<span class="badge b-amber">波动/丢包</span>';
+    } else if (n.healthState === 'healthy') {
+      healthBadge = '<span class="badge b-teal">稳定</span>';
+    }
+
+    const scoreBadge = typeof n.score === 'number' && n.score > 0
+      ? '<span class="badge b-blue mono">评分 ' + n.score.toFixed(0) + '</span>'
+      : '';
+    const srBadge = typeof n.successRate === 'number'
+      ? '<span class="badge ' + (n.successRate >= 0.95 ? 'b-green' : (n.successRate >= 0.8 ? 'b-amber' : 'b-red')) + ' mono">稳定率 ' + Math.round(n.successRate * 100) + '%</span>'
+      : '';
+
+    let lat = '';
+    if (typeof n.avgLatencyMs === 'number' && n.avgLatencyMs > 0) {
+      const jit = typeof n.jitterMs === 'number' && n.jitterMs > 0 ? ' ±' + n.jitterMs + 'ms' : '';
+      lat = '<span class="badge b-slate mono">均 ' + n.avgLatencyMs + 'ms' + jit + '</span>';
+    } else if (typeof n.lastLatencyMs === 'number') {
+      lat = '<span class="badge b-blue mono">' + n.lastLatencyMs + ' ms</span>';
+    }
+    const errBadge = n.lastError ? '<span class="badge b-red" title="' + esc(n.lastError) + '">' + esc(n.lastError.slice(0, 48)) + '</span>' : '';
+
     const cfBadge = n.cfOptimized
       ? (n.dialAddress && n.dialAddress !== n.address
         ? '<span class="badge b-teal mono">CF优选 -> ' + esc(n.dialAddress) + '</span>'
@@ -969,7 +1079,7 @@ function renderNodes() {
         '<strong>' + esc(n.name) + '</strong>' +
         '<span class="badge b-slate">' + esc(n.protocol).toUpperCase() + '</span>' +
         '<span class="muted mono">' + esc(n.address) + '</span>' +
-        cfBadge + activeBadge + lat +
+        cfBadge + activeBadge + healthBadge + srBadge + scoreBadge + lat + errBadge +
       '</div>' +
       '<div class="row-actions">' +
         switchBtn +
@@ -1152,6 +1262,10 @@ function populateSettingsForm(force = false) {
   document.getElementById('cfgCfRefreshMinutes').value = s.cfRefreshIntervalMinutes || 60;
   document.getElementById('cfgCfCustomCIDRs').value = (s.cfCustomCIDRs || []).join('\n');
 
+  document.getElementById('cfgAutoSelectEnabled').checked = s.autoSelectEnabled !== false;
+  document.getElementById('cfgAutoSelectProbeInterval').value = s.autoSelectProbeIntervalSeconds || 30;
+  document.getElementById('cfgAutoSelectFailoverMs').value = s.autoSelectFailoverTimeoutMs || 3500;
+
   document.getElementById('cfgProxyListen').value = s.proxyListen || '';
   document.getElementById('cfgPacListen').value = s.pacListen || '';
   document.getElementById('cfgHttpsListen').value = s.httpsListen || '';
@@ -1184,7 +1298,10 @@ async function saveSettings() {
     cfSampleCount: parseInt(document.getElementById('cfgCfSampleCount').value, 10) || 208,
     cfTopCount: parseInt(document.getElementById('cfgCfTopCount').value, 10) || 15,
     cfRefreshIntervalMinutes: parseInt(document.getElementById('cfgCfRefreshMinutes').value, 10) || 60,
-    cfCustomCIDRs: cidrs
+    cfCustomCIDRs: cidrs,
+    autoSelectEnabled: document.getElementById('cfgAutoSelectEnabled').checked,
+    autoSelectProbeIntervalSeconds: parseInt(document.getElementById('cfgAutoSelectProbeInterval').value, 10) || 30,
+    autoSelectFailoverTimeoutMs: parseInt(document.getElementById('cfgAutoSelectFailoverMs').value, 10) || 3500
   };
 
   try {
@@ -1236,6 +1353,40 @@ document.getElementById('toggleSysProxyHeader').addEventListener('change', e => 
 document.getElementById('toggleSysProxySettings').addEventListener('change', e => toggleSysProxy(e.target.checked));
 document.getElementById('copyPacHeaderBtn').addEventListener('click', copyPacUrl);
 document.getElementById('copyPacSettingsBtn').addEventListener('click', copyPacUrl);
+
+document.getElementById('toggleAutoSelect').addEventListener('change', async e => {
+  const enabled = e.target.checked;
+  try {
+    const r = await api('/api/outbounds/auto-select', { enabled });
+    if (currentState) {
+      currentState.autoSelect = r.autoSelect;
+      currentState.outbounds = r.outbounds;
+    }
+    renderNodes();
+    showToast(enabled ? '已开启自动优选代理（稳定优先 + 无感切换）' : '已关闭自动优选代理（仅使用当前手动节点）');
+  } catch (err) {
+    showToast('设置自动优选失败: ' + err.message);
+    await refresh();
+  }
+});
+
+document.getElementById('probeAllNodesBtn').addEventListener('click', async () => {
+  const btn = document.getElementById('probeAllNodesBtn');
+  btn.disabled = true;
+  btn.textContent = '探测中...';
+  try {
+    const r = await api('/api/outbounds/probe-all', {});
+    if (currentState) {
+      currentState.autoSelect = r.autoSelect;
+      currentState.outbounds = r.outbounds;
+    }
+    renderNodes();
+    showToast('已完成全部节点健康探测');
+  } catch (err) {
+    showToast('节点探测失败: ' + err.message);
+    await refresh();
+  }
+});
 
 document.getElementById('addNodeBtn').addEventListener('click', async () => {
   const el = document.getElementById('newUri');

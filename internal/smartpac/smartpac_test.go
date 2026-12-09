@@ -767,4 +767,38 @@ func TestSettingsAndMultiAddAPI(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/settings status = %d", rec.Code)
 	}
+
+	// Verify POST /api/outbounds/auto-select persists and toggles manager state
+	req = httptest.NewRequest(http.MethodPost, "/api/outbounds/auto-select", strings.NewReader(`{"enabled":false}`))
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/outbounds/auto-select status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if mgr.AutoSelectStatus().Enabled {
+		t.Fatalf("expected autoSelect disabled after toggle")
+	}
+	reloaded2, _, err := config.LoadOrDefault(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded2.AutoSelectEnabled() {
+		t.Fatalf("expected persisted AutoSelectEnabled=false")
+	}
+
+	// Verify POST /api/outbounds/probe-all
+	req = httptest.NewRequest(http.MethodPost, "/api/outbounds/probe-all", strings.NewReader(`{}`))
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/outbounds/probe-all status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	// Verify GET /api/state includes autoSelect
+	req = httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"autoSelect"`) {
+		t.Fatalf("GET /api/state missing autoSelect: code=%d body=%s", rec.Code, rec.Body.String())
+	}
 }

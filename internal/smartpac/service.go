@@ -36,32 +36,36 @@ var dashboardHTML []byte
 
 // StateSnapshot is returned by GET /api/state.
 type StateSnapshot struct {
-	Summary   StateSummary        `json:"summary"`
-	Config    StateConfig         `json:"config"`
-	Settings  *SettingsPayload    `json:"settings,omitempty"`
-	Autostart *autostart.Status   `json:"autostart,omitempty"`
-	SysProxy  *sysproxy.Status    `json:"sysproxy,omitempty"`
-	Outbounds []outbound.NodeInfo `json:"outbounds"`
-	CFIP      *cfip.Snapshot      `json:"cfip,omitempty"`
-	Domains   []DomainRow         `json:"domains"`
+	Summary    StateSummary               `json:"summary"`
+	Config     StateConfig                `json:"config"`
+	Settings   *SettingsPayload           `json:"settings,omitempty"`
+	Autostart  *autostart.Status          `json:"autostart,omitempty"`
+	SysProxy   *sysproxy.Status           `json:"sysproxy,omitempty"`
+	AutoSelect *outbound.AutoSelectStatus `json:"autoSelect,omitempty"`
+	Outbounds  []outbound.NodeInfo        `json:"outbounds"`
+	CFIP       *cfip.Snapshot             `json:"cfip,omitempty"`
+	Domains    []DomainRow                `json:"domains"`
 }
 
 // SettingsPayload exposes editable configuration fields for the Web Dashboard.
 type SettingsPayload struct {
-	ProxyListen              string   `json:"proxyListen"`
-	PACListen                string   `json:"pacListen"`
-	HTTPSListen              string   `json:"httpsListen"`
-	AuthUsername             string   `json:"authUsername"`
-	AuthPassword             string   `json:"authPassword"`
-	DirectTimeoutMs          int      `json:"directTimeoutMs"`
-	ProxyTimeoutMs           int      `json:"proxyTimeoutMs"`
-	DirectSlowThresholdMs    int      `json:"directSlowThresholdMs"`
-	CFEnabled                bool     `json:"cfEnabled"`
-	CFSampleCount            int      `json:"cfSampleCount"`
-	CFTopCount               int      `json:"cfTopCount"`
-	CFRefreshIntervalMinutes int      `json:"cfRefreshIntervalMinutes"`
-	CFTestHost               string   `json:"cfTestHost"`
-	CFCustomCIDRs            []string `json:"cfCustomCIDRs"`
+	ProxyListen                    string   `json:"proxyListen"`
+	PACListen                      string   `json:"pacListen"`
+	HTTPSListen                    string   `json:"httpsListen"`
+	AuthUsername                   string   `json:"authUsername"`
+	AuthPassword                   string   `json:"authPassword"`
+	DirectTimeoutMs                int      `json:"directTimeoutMs"`
+	ProxyTimeoutMs                 int      `json:"proxyTimeoutMs"`
+	DirectSlowThresholdMs          int      `json:"directSlowThresholdMs"`
+	CFEnabled                      bool     `json:"cfEnabled"`
+	CFSampleCount                  int      `json:"cfSampleCount"`
+	CFTopCount                     int      `json:"cfTopCount"`
+	CFRefreshIntervalMinutes       int      `json:"cfRefreshIntervalMinutes"`
+	CFTestHost                     string   `json:"cfTestHost"`
+	CFCustomCIDRs                  []string `json:"cfCustomCIDRs"`
+	AutoSelectEnabled              bool     `json:"autoSelectEnabled"`
+	AutoSelectProbeIntervalSeconds int      `json:"autoSelectProbeIntervalSeconds"`
+	AutoSelectFailoverTimeoutMs    int      `json:"autoSelectFailoverTimeoutMs"`
 }
 
 // StateSummary aggregates learned domain counts and queue size.
@@ -395,6 +399,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleAPIOutboundAdd(w, r)
 	case "/api/outbounds/remove":
 		s.handleAPIOutboundRemove(w, r)
+	case "/api/outbounds/auto-select":
+		s.handleAPIOutboundAutoSelect(w, r)
+	case "/api/outbounds/probe-all":
+		s.handleAPIOutboundProbeAll(w, r)
 	case "/api/outbound/exit-ip":
 		s.handleAPIOutboundExitIP(w, r)
 	case "/api/cfip":
@@ -771,6 +779,60 @@ func (s *Service) handleAPIOutboundRemove(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Service) handleAPIOutboundAutoSelect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || s.outbounds == nil {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	s.outbounds.SetAutoSelectEnabled(body.Enabled)
+
+	s.mu.Lock()
+	if s.cfg.AutoSelect == nil {
+		s.cfg.AutoSelect = &config.AutoSelectConfig{}
+	}
+	en := body.Enabled
+	s.cfg.AutoSelect.Enabled = &en
+	cfgPath := s.configPath
+	var saveErr error
+	if cfgPath != "" {
+		saveErr = s.cfg.Save(cfgPath)
+	}
+	s.mu.Unlock()
+
+	if saveErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存配置失败: " + saveErr.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"autoSelect": s.outbounds.AutoSelectStatus(),
+		"outbounds":  s.outbounds.List(),
+	})
+}
+
+func (s *Service) handleAPIOutboundProbeAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || s.outbounds == nil {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	s.outbounds.ProbeAllNodes(ctx)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"autoSelect": s.outbounds.AutoSelectStatus(),
+		"outbounds":  s.outbounds.List(),
+	})
 }
 
 // HandleProxyVisit classifies rawHost, updates counters/learners, and returns DIRECT or UPSTREAM.
@@ -1272,8 +1334,11 @@ func (s *Service) GetStateSnapshot() StateSnapshot {
 	s.mu.Unlock()
 
 	var nodes []outbound.NodeInfo
+	var autoStatus *outbound.AutoSelectStatus
 	if s.outbounds != nil {
 		nodes = s.outbounds.List()
+		st := s.outbounds.AutoSelectStatus()
+		autoStatus = &st
 	}
 	var cfSnap *cfip.Snapshot
 	if cfMgr != nil {
@@ -1306,12 +1371,13 @@ func (s *Service) GetStateSnapshot() StateSnapshot {
 			PACURL:     pacURL,
 			ConfigPath: cfgPath,
 		},
-		Settings:  settingsPayload,
-		Autostart: asStatus,
-		SysProxy:  spStatus,
-		Outbounds: nodes,
-		CFIP:      cfSnap,
-		Domains:   rows,
+		Settings:   settingsPayload,
+		Autostart:  asStatus,
+		SysProxy:   spStatus,
+		AutoSelect: autoStatus,
+		Outbounds:  nodes,
+		CFIP:       cfSnap,
+		Domains:    rows,
 	}
 }
 
@@ -1323,23 +1389,30 @@ func (s *Service) buildSettingsPayloadLocked() *SettingsPayload {
 	if cf == nil {
 		cf = &config.CFOptimizeConfig{}
 	}
+	autoSel := s.cfg.AutoSelect
+	if autoSel == nil {
+		autoSel = &config.AutoSelectConfig{}
+	}
 	customCIDRs := make([]string, len(cf.CustomCIDRs))
 	copy(customCIDRs, cf.CustomCIDRs)
 	return &SettingsPayload{
-		ProxyListen:              s.cfg.ProxyListen,
-		PACListen:                s.cfg.PACListen,
-		HTTPSListen:              s.cfg.HTTPSListen,
-		AuthUsername:             s.cfg.AuthUsername,
-		AuthPassword:             s.cfg.AuthPassword,
-		DirectTimeoutMs:          s.cfg.DirectTimeoutMs,
-		ProxyTimeoutMs:           s.cfg.ProxyTimeoutMs,
-		DirectSlowThresholdMs:    s.cfg.DirectSlowThresholdMs,
-		CFEnabled:                s.cfg.CFOptimizeEnabled(),
-		CFSampleCount:            cf.SampleCount,
-		CFTopCount:               cf.TopCount,
-		CFRefreshIntervalMinutes: cf.RefreshIntervalMinutes,
-		CFTestHost:               cf.TestHost,
-		CFCustomCIDRs:            customCIDRs,
+		ProxyListen:                    s.cfg.ProxyListen,
+		PACListen:                      s.cfg.PACListen,
+		HTTPSListen:                    s.cfg.HTTPSListen,
+		AuthUsername:                   s.cfg.AuthUsername,
+		AuthPassword:                   s.cfg.AuthPassword,
+		DirectTimeoutMs:                s.cfg.DirectTimeoutMs,
+		ProxyTimeoutMs:                 s.cfg.ProxyTimeoutMs,
+		DirectSlowThresholdMs:          s.cfg.DirectSlowThresholdMs,
+		CFEnabled:                      s.cfg.CFOptimizeEnabled(),
+		CFSampleCount:                  cf.SampleCount,
+		CFTopCount:                     cf.TopCount,
+		CFRefreshIntervalMinutes:       cf.RefreshIntervalMinutes,
+		CFTestHost:                     cf.TestHost,
+		CFCustomCIDRs:                  customCIDRs,
+		AutoSelectEnabled:              s.cfg.AutoSelectEnabled(),
+		AutoSelectProbeIntervalSeconds: autoSel.ProbeIntervalSeconds,
+		AutoSelectFailoverTimeoutMs:    autoSel.FailoverTimeoutMs,
 	}
 }
 
@@ -1427,6 +1500,25 @@ func (s *Service) handleAPISettings(w http.ResponseWriter, r *http.Request) {
 		s.cfg.CFOptimize.TestHost = strings.TrimSpace(body.CFTestHost)
 		s.cfg.CFOptimize.CustomCIDRs = cleanedCIDRs
 
+		if s.cfg.AutoSelect == nil {
+			s.cfg.AutoSelect = &config.AutoSelectConfig{}
+		}
+		autoEnabled := body.AutoSelectEnabled
+		s.cfg.AutoSelect.Enabled = &autoEnabled
+		if body.AutoSelectProbeIntervalSeconds > 0 {
+			s.cfg.AutoSelect.ProbeIntervalSeconds = body.AutoSelectProbeIntervalSeconds
+		}
+		if body.AutoSelectFailoverTimeoutMs > 0 {
+			s.cfg.AutoSelect.FailoverTimeoutMs = body.AutoSelectFailoverTimeoutMs
+		}
+		autoOpts := outbound.AutoSelectOptions{
+			Enabled:         s.cfg.AutoSelectEnabled(),
+			ProbeInterval:   time.Duration(s.cfg.AutoSelect.ProbeIntervalSeconds) * time.Second,
+			ProbeTimeout:    time.Duration(s.cfg.AutoSelect.ProbeTimeoutMs) * time.Millisecond,
+			FailoverTimeout: time.Duration(s.cfg.AutoSelect.FailoverTimeoutMs) * time.Millisecond,
+			ProbeTarget:     s.cfg.AutoSelect.ProbeTarget,
+		}
+
 		if s.outbounds != nil {
 			s.cfg.ActiveNode = ""
 			if info, ok := s.outbounds.ActiveInfo(); ok {
@@ -1462,6 +1554,9 @@ func (s *Service) handleAPISettings(w http.ResponseWriter, r *http.Request) {
 		if saveErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存配置失败: " + saveErr.Error()})
 			return
+		}
+		if s.outbounds != nil {
+			s.outbounds.SetAutoSelectOptions(autoOpts)
 		}
 		if cfMgr != nil {
 			cfMgr.UpdateOptions(cfOpts)

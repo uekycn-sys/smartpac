@@ -180,12 +180,20 @@ func main() {
 	defer mgr.Close()
 
 	cfipMgr.SetProxyDialer(mgr.DialWithCFIP)
+	mgr.SetCFIPProvider(cfipMgr)
+	mgr.SetAutoSelectOptions(outbound.AutoSelectOptions{
+		Enabled:         cfg.AutoSelectEnabled(),
+		ProbeInterval:   time.Duration(cfg.AutoSelect.ProbeIntervalSeconds) * time.Second,
+		ProbeTimeout:    time.Duration(cfg.AutoSelect.ProbeTimeoutMs) * time.Millisecond,
+		FailoverTimeout: time.Duration(cfg.AutoSelect.FailoverTimeoutMs) * time.Millisecond,
+		ProbeTarget:     cfg.AutoSelect.ProbeTarget,
+	})
 
 	cfipMgr.SetOnIPChangeDetailed(func(oldIP, newIP, reason string) {
 		if info, ok := mgr.ActiveInfo(); ok && info.CFOptimized {
-			if reason == "scan" {
+			if reason == "scan" || reason == "failover" {
 				mgr.CloseIdleConnections()
-				log.Printf("[smartpac] CF optimal IP updated (%s -> %s), cleared idle connections (live streams preserved)", oldIP, newIP)
+				log.Printf("[smartpac] CF optimal IP updated (%s -> %s, reason=%s), cleared idle connections (live streams preserved)", oldIP, newIP, reason)
 				return
 			}
 			closed := mgr.ResetActiveConnections()
@@ -197,6 +205,7 @@ func main() {
 	defer stop()
 
 	go cfipMgr.Start(ctx)
+	go mgr.StartAutoSelect(ctx)
 
 	// 1. Direct-to-outbound local proxy (SOCKS5 + HTTP + HTTPS CONNECT) on cfg.ProxyListen
 	upstreamProxy := mixed.New(cfg.ProxyListen, mgr.DialContext, cfg.AuthUsername, cfg.AuthPassword, nil)
