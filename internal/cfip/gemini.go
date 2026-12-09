@@ -13,16 +13,17 @@ import (
 )
 
 const (
-	defaultGoogleProbeURL = "https://www.google.com/generate_204"
-	defaultGeminiCheckURL = "https://gemini.google.com/app"
-	browserUserAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	defaultGoogleProbeURL    = "https://www.google.com/generate_204"
+	defaultGeminiCheckURL    = "https://gemini.google.com/app"
+	defaultGeminiCheckRounds = 3
+	browserUserAgent         = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 var geminiCountryPattern = regexp.MustCompile(`,2,1,200,"([A-Z]{2,3})"`)
 
 // GeminiCheckResult stores the live availability and detected region from gemini.google.com/app.
 type GeminiCheckResult struct {
-	Status     string `json:"status"` // "available", "restricted", "blocked", "unknown"
+	Status     string `json:"status"` // "available", "unstable", "restricted", "blocked", "unknown"
 	Region     string `json:"region,omitempty"`
 	HTTPStatus int    `json:"httpStatus,omitempty"`
 	LatencyMs  int64  `json:"latencyMs,omitempty"`
@@ -144,9 +145,87 @@ done:
 	return medianMs, jitterMs, lossRate, okCount
 }
 
-// checkGemini probes gemini.google.com/app through dialFn and parses the server-detected region code
-// from WIZ_global_data (`,2,1,200,"<ISO-3166-1-alpha-3>"`) plus redirect/status checks.
+// checkGemini probes gemini.google.com/app across multiple rounds through dialFn to catch
+// intermittent egress-IP contamination (e.g., restricted regions mixed into a PoP's egress pool).
 func checkGemini(
+	ctx context.Context,
+	dialFn func(ctx context.Context, network, address string) (net.Conn, error),
+	targetURL string,
+	insecureSkipVerify bool,
+) GeminiCheckResult {
+	return checkGeminiMultiRound(ctx, dialFn, targetURL, defaultGeminiCheckRounds, insecureSkipVerify)
+}
+
+func checkGeminiMultiRound(
+	ctx context.Context,
+	dialFn func(ctx context.Context, network, address string) (net.Conn, error),
+	targetURL string,
+	rounds int,
+	insecureSkipVerify bool,
+) GeminiCheckResult {
+	if dialFn == nil {
+		return GeminiCheckResult{Status: "unknown"}
+	}
+	if rounds <= 0 {
+		rounds = defaultGeminiCheckRounds
+	}
+
+	var availableCount int
+	var sumAvailableLatency int64
+	var firstRegion string
+	var lastHTTPStatus int
+	var lastLatencyMs int64
+
+	for i := 0; i < rounds; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		res := checkGeminiOnce(ctx, dialFn, targetURL, insecureSkipVerify)
+		if res.HTTPStatus != 0 {
+			lastHTTPStatus = res.HTTPStatus
+		}
+		if res.LatencyMs > 0 {
+			lastLatencyMs = res.LatencyMs
+		}
+		switch res.Status {
+		case "restricted", "blocked":
+			return res
+		case "available":
+			availableCount++
+			sumAvailableLatency += res.LatencyMs
+			if firstRegion == "" && res.Region != "" {
+				firstRegion = res.Region
+			}
+		}
+	}
+
+	minRequired := rounds
+	if rounds > 2 {
+		minRequired = rounds - 1
+	}
+	if availableCount >= minRequired {
+		avgLat := sumAvailableLatency / int64(availableCount)
+		if avgLat < 1 {
+			avgLat = 1
+		}
+		return GeminiCheckResult{
+			Status:     "available",
+			Region:     firstRegion,
+			HTTPStatus: lastHTTPStatus,
+			LatencyMs:  avgLat,
+		}
+	}
+
+	return GeminiCheckResult{
+		Status:     "unknown",
+		HTTPStatus: lastHTTPStatus,
+		LatencyMs:  lastLatencyMs,
+	}
+}
+
+// checkGeminiOnce probes gemini.google.com/app once through dialFn and parses the server-detected
+// region code from WIZ_global_data (`,2,1,200,"<ISO-3166-1-alpha-3>"`) plus redirect/status checks.
+func checkGeminiOnce(
 	ctx context.Context,
 	dialFn func(ctx context.Context, network, address string) (net.Conn, error),
 	targetURL string,

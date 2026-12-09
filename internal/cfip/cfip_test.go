@@ -703,3 +703,131 @@ func TestGeminiPreferredIPsPriority(t *testing.T) {
 		t.Fatalf("BackupIP = %q, want 104.16.0.5", b)
 	}
 }
+
+func TestCheckGeminiMultiRoundCatchesIntermittentRestricted(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		if n == 2 {
+			_, _ = w.Write([]byte(`["",2,1,200,"IRN",null]`))
+			return
+		}
+		_, _ = w.Write([]byte(`["",2,1,200,"DEU",null]`))
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	dialFn := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, u.Host)
+	}
+
+	got := checkGemini(context.Background(), dialFn, srv.URL+"/app", true)
+	if got.Status != "restricted" || got.Region != "IR" {
+		t.Fatalf("checkGemini = %+v, want Status=restricted Region=IR", got)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected fail-fast after 2 calls on restricted round, got %d calls", calls.Load())
+	}
+}
+
+func TestApplyColoGeminiContamination(t *testing.T) {
+	results := []IPResult{
+		{
+			IP:            "104.24.218.129",
+			Colo:          "FRA",
+			CountryCode:   "DE",
+			LatencyMs:     450,
+			ProxyTested:   true,
+			GeminiChecked: true,
+			GeminiStatus:  "available",
+			GeminiRegion:  "DE",
+		},
+		{
+			IP:            "104.24.69.88",
+			Colo:          "FRA",
+			CountryCode:   "DE",
+			LatencyMs:     480,
+			ProxyTested:   true,
+			GeminiChecked: true,
+			GeminiStatus:  "restricted",
+			GeminiRegion:  "IR",
+		},
+		{
+			IP:            "103.31.4.121",
+			Colo:          "DEN",
+			CountryCode:   "US",
+			LatencyMs:     580,
+			ProxyTested:   true,
+			GeminiChecked: true,
+			GeminiStatus:  "available",
+			GeminiRegion:  "US",
+		},
+	}
+
+	applyColoGeminiContamination(results)
+	m := NewManager(Options{Enabled: true, CacheFile: filepath.Join(t.TempDir(), "cf.json")})
+	m.mu.RLock()
+	for i := range results {
+		m.enrichResultLocked(&results[i])
+		results[i].Score = computeScore(results[i])
+	}
+	m.mu.RUnlock()
+
+	if results[0].GeminiStatus != "unstable" {
+		t.Fatalf("lucky FRA IP GeminiStatus = %q, want unstable", results[0].GeminiStatus)
+	}
+	if results[0].GeminiRegion != "DE/IR" {
+		t.Fatalf("lucky FRA IP GeminiRegion = %q, want DE/IR", results[0].GeminiRegion)
+	}
+	if results[0].GeminiSafe != "restricted" {
+		t.Fatalf("lucky FRA IP GeminiSafe = %q, want restricted", results[0].GeminiSafe)
+	}
+	if results[2].GeminiStatus != "available" || results[2].GeminiSafe != "safe" {
+		t.Fatalf("clean DEN IP unexpectedly altered: %+v", results[2])
+	}
+	if best := pickBestAutoIP(results); best != "103.31.4.121" {
+		t.Fatalf("pickBestAutoIP = %q, want 103.31.4.121", best)
+	}
+}
+
+func TestPickBestAutoIPPrefersVerifiedAvailableOverUnknown(t *testing.T) {
+	results := []IPResult{
+		{
+			IP:            "104.25.31.131",
+			Colo:          "FRA",
+			CountryCode:   "DE",
+			ProxyTested:   true,
+			GeminiChecked: true,
+			GeminiStatus:  "unknown",
+			GeminiSafe:    "unknown",
+			Score:         900,
+		},
+		{
+			IP:            "103.31.4.121",
+			Colo:          "DEN",
+			CountryCode:   "US",
+			ProxyTested:   true,
+			GeminiChecked: true,
+			GeminiStatus:  "available",
+			GeminiSafe:    "safe",
+			Score:         1500,
+		},
+	}
+
+	if got := pickBestAutoIP(results); got != "103.31.4.121" {
+		t.Fatalf("pickBestAutoIP = %q, want 103.31.4.121 (verified available over unknown)", got)
+	}
+
+	ip, unhealthy := pickBestAutoIPWithStickiness(results, "104.25.31.131")
+	if ip != "103.31.4.121" || !unhealthy {
+		t.Fatalf("pickBestAutoIPWithStickiness(unknown) = (%q, unhealthy=%v), want (103.31.4.121, true)", ip, unhealthy)
+	}
+
+	results[0].GeminiStatus = "unstable"
+	results[0].GeminiSafe = "restricted"
+	ip, unhealthy = pickBestAutoIPWithStickiness(results, "104.25.31.131")
+	if ip != "103.31.4.121" || !unhealthy {
+		t.Fatalf("pickBestAutoIPWithStickiness(unstable) = (%q, unhealthy=%v), want (103.31.4.121, true)", ip, unhealthy)
+	}
+}

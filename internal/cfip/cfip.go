@@ -405,10 +405,14 @@ func (m *Manager) enrichResultLocked(r *IPResult) {
 		switch r.GeminiStatus {
 		case "available":
 			r.GeminiSafe = "safe"
-		case "restricted", "blocked":
+		case "restricted", "blocked", "unstable":
 			r.GeminiSafe = "restricted"
 		default:
-			r.GeminiSafe = GeminiSafety(r.CountryCode)
+			if GeminiSafety(r.CountryCode) == "restricted" {
+				r.GeminiSafe = "restricted"
+			} else {
+				r.GeminiSafe = "unknown"
+			}
 		}
 	} else {
 		r.GeminiSafe = GeminiSafety(r.CountryCode)
@@ -507,7 +511,7 @@ func geminiTier(c IPResult) int {
 		switch c.GeminiStatus {
 		case "available":
 			return 0
-		case "restricted", "blocked":
+		case "restricted", "blocked", "unstable":
 			return 3
 		default:
 			if c.GeminiSafe == "restricted" {
@@ -1048,6 +1052,8 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 		wg.Wait()
 	}
 
+	applyColoGeminiContamination(allResults)
+
 	m.mu.RLock()
 	for i := range allResults {
 		m.enrichResultLocked(&allResults[i])
@@ -1142,15 +1148,28 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 			for i, r := range allResults {
 				byIP[r.IP] = i
 			}
-			m.mu.RLock()
-			for i := range finalResults {
-				m.enrichResultLocked(&finalResults[i])
-				finalResults[i].Score = computeScore(finalResults[i])
-				if j, ok := byIP[finalResults[i].IP]; ok {
-					allResults[j] = finalResults[i]
+			for _, r := range finalResults {
+				if j, ok := byIP[r.IP]; ok {
+					allResults[j] = r
 				}
 			}
+			applyColoGeminiContamination(allResults)
+			m.mu.RLock()
+			for i := range allResults {
+				m.enrichResultLocked(&allResults[i])
+				allResults[i].Score = computeScore(allResults[i])
+			}
 			m.mu.RUnlock()
+			for i := range finalResults {
+				if j, ok := byIP[finalResults[i].IP]; ok {
+					finalResults[i] = allResults[j]
+				} else {
+					m.mu.RLock()
+					m.enrichResultLocked(&finalResults[i])
+					m.mu.RUnlock()
+					finalResults[i].Score = computeScore(finalResults[i])
+				}
+			}
 			sortResultsByScore(finalResults)
 		}
 	}
@@ -1239,10 +1258,14 @@ func computeScore(r IPResult) float64 {
 			switch r.GeminiStatus {
 			case "available":
 				score -= 40.0
+			case "unstable":
+				score += 1400.0
 			case "restricted":
 				score += 1500.0
 			case "blocked":
 				score += 2000.0
+			default:
+				score += 600.0
 			}
 		} else if r.GeminiSafe == "restricted" {
 			score += 800.0
@@ -1382,6 +1405,72 @@ func selectDiverseResults(sorted []IPResult, limit, maxPerCIDR int) []IPResult {
 	return selected
 }
 
+// applyColoGeminiContamination detects Cloudflare PoPs (Colos) whose shared egress IP pool
+// is contaminated with Gemini-restricted or blocked regions, and downgrades "available" results
+// in those Colos to "unstable" so they are not selected as reliable Gemini nodes.
+func applyColoGeminiContamination(results []IPResult) {
+	type coloStats struct {
+		checkedIPs       int
+		restrictedIPs    int
+		blockedIPs       int
+		restrictedRegion string
+	}
+	statsByColo := make(map[string]*coloStats)
+	for _, r := range results {
+		if !r.GeminiChecked || strings.TrimSpace(r.Colo) == "" {
+			continue
+		}
+		colo := strings.ToUpper(strings.TrimSpace(r.Colo))
+		st := statsByColo[colo]
+		if st == nil {
+			st = &coloStats{}
+			statsByColo[colo] = st
+		}
+		st.checkedIPs++
+		switch r.GeminiStatus {
+		case "restricted":
+			st.restrictedIPs++
+			if st.restrictedRegion == "" && r.GeminiRegion != "" {
+				st.restrictedRegion = r.GeminiRegion
+			}
+		case "blocked":
+			st.blockedIPs++
+		}
+	}
+
+	contaminated := make(map[string]string)
+	for colo, st := range statsByColo {
+		if st.restrictedIPs >= 1 || st.blockedIPs >= 2 ||
+			(st.blockedIPs >= 1 && st.checkedIPs >= 2 && float64(st.blockedIPs)/float64(st.checkedIPs) >= 0.34) {
+			contaminated[colo] = st.restrictedRegion
+		}
+	}
+	if len(contaminated) == 0 {
+		return
+	}
+
+	for i := range results {
+		if !results[i].GeminiChecked || strings.TrimSpace(results[i].Colo) == "" {
+			continue
+		}
+		colo := strings.ToUpper(strings.TrimSpace(results[i].Colo))
+		rr, ok := contaminated[colo]
+		if !ok {
+			continue
+		}
+		if results[i].GeminiStatus == "available" {
+			results[i].GeminiStatus = "unstable"
+			if rr != "" && !strings.Contains(results[i].GeminiRegion, rr) {
+				if results[i].GeminiRegion == "" {
+					results[i].GeminiRegion = rr
+				} else {
+					results[i].GeminiRegion = results[i].GeminiRegion + "/" + rr
+				}
+			}
+		}
+	}
+}
+
 func pickBestAutoIP(results []IPResult) string {
 	if len(results) == 0 {
 		return ""
@@ -1397,24 +1486,26 @@ func pickBestAutoIP(results []IPResult) string {
 		usable = results
 	}
 
-	var nonRestricted []IPResult
-	for _, r := range usable {
-		if r.GeminiSafe != "restricted" {
-			nonRestricted = append(nonRestricted, r)
+	bestTier := geminiTier(usable[0])
+	for _, r := range usable[1:] {
+		if t := geminiTier(r); t < bestTier {
+			bestTier = t
 		}
-	}
-	pool := usable
-	if len(nonRestricted) > 0 {
-		pool = nonRestricted
 	}
 
-	best := pool[0]
-	for _, r := range pool[1:] {
-		if r.Score < best.Score {
-			best = r
+	var best *IPResult
+	for i := range usable {
+		if geminiTier(usable[i]) != bestTier {
+			continue
+		}
+		if best == nil || usable[i].Score < best.Score {
+			best = &usable[i]
 		}
 	}
-	return best.IP
+	if best != nil {
+		return best.IP
+	}
+	return usable[0].IP
 }
 
 func pickBestAutoIPWithStickiness(results []IPResult, currentIP string) (ip string, currentUnhealthy bool) {
@@ -1438,7 +1529,8 @@ func pickBestAutoIPWithStickiness(results []IPResult, currentIP string) (ip stri
 	if cur == nil {
 		return bestIP, true
 	}
-	if (cur.ProxyTested && cur.ProxyLossRate >= 0.25) || cur.GeminiSafe == "restricted" {
+	if (cur.ProxyTested && cur.ProxyLossRate >= 0.25) || cur.GeminiSafe == "restricted" ||
+		(best != nil && geminiTier(*cur) > geminiTier(*best)) {
 		return bestIP, true
 	}
 	if best != nil && best.IP != cur.IP && best.Score < cur.Score*0.85 && (cur.Score-best.Score) >= 100.0 {
@@ -1476,6 +1568,7 @@ func (m *Manager) updatePoolLocked(results []IPResult, testedSet map[string]bool
 			continue
 		}
 		healthySeen[r.IP] = true
+		geminiRestricted := r.GeminiChecked && r.GeminiSafe == "restricted"
 		if entry, exists := m.pool[r.IP]; exists {
 			entry.CIDR = r.CIDR
 			entry.Colo = r.Colo
@@ -1499,11 +1592,15 @@ func (m *Manager) updatePoolLocked(results []IPResult, testedSet map[string]bool
 			} else {
 				entry.Score = r.Score
 			}
-			entry.SuccessCount++
-			entry.ConsecutiveFails = 0
 			entry.LastTestedAt = nowISO
-			entry.LastGoodAt = nowISO
-		} else {
+			if geminiRestricted {
+				entry.ConsecutiveFails++
+			} else {
+				entry.SuccessCount++
+				entry.ConsecutiveFails = 0
+				entry.LastGoodAt = nowISO
+			}
+		} else if !geminiRestricted {
 			m.pool[r.IP] = &PoolEntry{
 				IP:              r.IP,
 				CIDR:            r.CIDR,
@@ -1778,6 +1875,9 @@ func (m *Manager) sampleCandidateIPs(poolOnly bool) ([]string, map[string]bool) 
 		// Prioritize Asia-Pacific pool entries first, then top-scored pool entries.
 		for _, wantAPAC := range []bool{true, false} {
 			for _, e := range poolEntries {
+				if e.GeminiSafe == "restricted" {
+					continue
+				}
 				if wantAPAC && !IsAsiaPacificCountry(e.CountryCode) {
 					continue
 				}

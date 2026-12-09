@@ -855,6 +855,7 @@ function geminiBadgeHTML(c) {
   if (c && c.geminiChecked) {
     const reg = c.geminiRegion ? ' (' + esc(c.geminiRegion) + ')' : '';
     if (c.geminiStatus === 'available') return '<span class="badge b-green">Gemini ✓' + reg + '</span>';
+    if (c.geminiStatus === 'unstable') return '<span class="badge b-amber" title="同机房出口IP池混杂受限地区，Gemini可能间歇不可用">Gemini 不稳定' + reg + '</span>';
     if (c.geminiStatus === 'restricted') return '<span class="badge b-red">Gemini 受限' + reg + '</span>';
     if (c.geminiStatus === 'blocked') return '<span class="badge b-red">Gemini 拦截' + reg + '</span>';
     return '<span class="badge b-slate">Gemini 未知</span>';
@@ -1116,7 +1117,13 @@ function renderCFIP() {
   const curGeminiBadge = cf.currentGeminiChecked
     ? (cf.currentGeminiStatus === 'available'
         ? '<span class="badge b-green">Gemini ✓' + (cf.currentGeminiRegion ? ' ' + esc(cf.currentGeminiRegion) : '') + '</span> '
-        : '<span class="badge b-red">Gemini ' + esc(cf.currentGeminiStatus || '受限') + '</span> ')
+        : cf.currentGeminiStatus === 'unstable'
+          ? '<span class="badge b-amber" title="同机房出口IP池混杂受限地区，Gemini可能间歇不可用">Gemini 不稳定' + (cf.currentGeminiRegion ? ' (' + esc(cf.currentGeminiRegion) + ')' : '') + '</span> '
+          : cf.currentGeminiStatus === 'restricted'
+            ? '<span class="badge b-red">Gemini 受限' + (cf.currentGeminiRegion ? ' (' + esc(cf.currentGeminiRegion) + ')' : '') + '</span> '
+            : cf.currentGeminiStatus === 'blocked'
+              ? '<span class="badge b-red">Gemini 拦截</span> '
+              : '<span class="badge b-slate">Gemini 未知</span> ')
     : (cf.currentGeminiSafe === 'restricted' ? '<span class="badge b-red">Gemini受限区</span> ' : '');
 
   const curHtml = cf.currentIP
