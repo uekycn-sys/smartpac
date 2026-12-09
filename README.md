@@ -75,10 +75,16 @@ go run ./cmd/smartpac --init-pac
 
 ## Cross-Platform Build
 
-- **Windows (PowerShell)**: `powershell -ExecutionPolicy Bypass -File .\build.ps1`
+- **Windows (PowerShell)**: `.\build.ps1` (or `powershell -ExecutionPolicy Bypass -File .\build.ps1`)
 - **macOS / Linux (Make)**: `make build-all`
 
 Binaries are output to `dist/` with `CGO_ENABLED=0`.
+
+### One-Click Restart (Windows)
+
+- Restart running service silently: `.\restart.ps1`
+- Stop, rebuild, and restart: `.\restart.ps1 -Build`
+- Restart and open Web Dashboard: `.\restart.ps1 -OpenDashboard`
 
 ## Adding a New Outbound Protocol
 
