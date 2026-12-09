@@ -21,9 +21,11 @@ const (
 	maxHealthSamples        = 20
 	sampleHalfLifeSeconds   = 180.0
 	maxFailoverAttempts     = 4
-	switchDwellDuration     = 60 * time.Second
-	qualitySwitchMargin     = 10.0
+	switchDwellDuration     = 120 * time.Second
+	qualitySwitchMargin     = 15.0
 	universalFailProbeDelay = 10 * time.Second
+	streamFailWindow        = 20 * time.Second
+	streamFailThreshold     = 2
 )
 
 // CFIPFailoverProvider supplies Gemini-preferred Cloudflare edge IPs and accepts per-IP health feedback.
@@ -81,8 +83,9 @@ type healthSample struct {
 }
 
 type nodeHealth struct {
-	samples          []healthSample
-	score            float64
+	samples           []healthSample
+	recentStreamFails []time.Time
+	score             float64
 	successRate      float64
 	hasSamples       bool
 	avgLatencyMs     int64
@@ -196,8 +199,8 @@ func (h *nodeHealth) recompute(now time.Time) {
 		h.jitterMs = 0
 	}
 
-	stabilityScore := 75.0 * math.Pow(sr, 3)
-	jitterPenalty := math.Min(10.0, float64(h.jitterMs)/40.0)
+	stabilityScore := 85.0 * math.Pow(sr, 3)
+	jitterPenalty := math.Min(12.0, float64(h.jitterMs)/35.0)
 
 	speedScore := 0.0
 	if latWeight > 0 {
@@ -207,12 +210,12 @@ func (h *nodeHealth) recompute(now time.Time) {
 		} else if speedFactor > 1 {
 			speedFactor = 1
 		}
-		speedScore = 25.0 * speedFactor
+		speedScore = 15.0 * speedFactor
 	} else {
-		speedScore = 10.0
+		speedScore = 7.0
 	}
 
-	failPenalty := 20.0 * float64(h.consecutiveFails)
+	failPenalty := 25.0 * float64(h.consecutiveFails)
 	score := stabilityScore + speedScore - jitterPenalty - failPenalty
 	if score < 0 {
 		score = 0
@@ -761,12 +764,16 @@ func (m *Manager) evaluateAutoSwitchLocked(reason string, now time.Time) (change
 	}
 
 	emergency := active.health.isInCooldown(now) ||
-		(active.health.consecutiveFails >= 1 && best.health.consecutiveFails == 0 && best.health.score >= active.health.score+5.0)
+		(active.health.consecutiveFails >= 1 && best.health.consecutiveFails == 0 && best.health.score >= active.health.score+5.0) ||
+		(active.health.successRate < 0.85 && best.health.successRate >= 0.95 && best.health.consecutiveFails == 0)
 
 	dwellElapsed := m.lastSwitchAt.IsZero() || now.Sub(m.lastSwitchAt) >= switchDwellDuration
+	activeVerySlow := active.health.avgLatencyMs > 1200 || active.health.jitterMs > 400
+	activeStable := active.health.consecutiveFails == 0 && active.health.successRate >= 0.95
 	upgrade := dwellElapsed &&
-		best.health.consecutiveOK >= 2 &&
-		best.health.score >= active.health.score+qualitySwitchMargin
+		best.health.consecutiveOK >= 3 &&
+		best.health.score >= active.health.score+qualitySwitchMargin &&
+		(!activeStable || activeVerySlow)
 
 	if !emergency && !upgrade {
 		return false, "", ""
@@ -779,6 +786,73 @@ func (m *Manager) evaluateAutoSwitchLocked(reason string, now time.Time) (change
 	m.lastSwitchReason = reason
 	m.notifyChangeLocked()
 	return true, oldName, newName
+}
+
+func (m *Manager) isNodeDegraded(node *managedNode) bool {
+	if node == nil {
+		return false
+	}
+	m.mu.RLock()
+	degraded := node.health.consecutiveFails > 0 || node.health.healthState == "degraded" || node.health.healthState == "cooldown"
+	m.mu.RUnlock()
+	return degraded
+}
+
+func formatCandidateLabel(c dialCandidate) string {
+	if c.node == nil {
+		return ""
+	}
+	if c.overrideIP != "" {
+		return c.node.name + "(" + c.overrideIP + ")"
+	}
+	return c.node.name
+}
+
+// recordStreamFailure tracks mid-stream transport failures that occur after initial handshake
+// (e.g. QUIC/UDP packet loss resets) and penalizes the node when repeated failures occur.
+func (m *Manager) recordStreamFailure(cand dialCandidate, err error) {
+	if m == nil || cand.node == nil {
+		return
+	}
+	now := time.Now()
+	cf := m.cfProvider
+
+	m.mu.Lock()
+	if !m.autoSelect.Enabled {
+		m.mu.Unlock()
+		return
+	}
+	cutoff := now.Add(-streamFailWindow)
+	kept := cand.node.health.recentStreamFails[:0]
+	for _, ts := range cand.node.health.recentStreamFails {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	kept = append(kept, now)
+	cand.node.health.recentStreamFails = kept
+	if len(kept) < streamFailThreshold {
+		m.mu.Unlock()
+		return
+	}
+	cand.node.health.recentStreamFails = nil
+	if err != nil {
+		cand.node.lastError = err.Error()
+	}
+	cand.node.health.recordFailure(now)
+	score := cand.node.health.score
+	switched, oldName, newName := m.evaluateAutoSwitchLocked("stream_error", now)
+	m.mu.Unlock()
+
+	if cf != nil && cand.overrideIP != "" {
+		cf.ReportFailure(cand.overrideIP)
+	}
+	log.Printf("[outbound] mid-stream failures detected on %s (%v); score=%.1f", formatCandidateLabel(cand), err, score)
+	if switched {
+		m.CloseIdleConnections()
+		log.Printf("[outbound] auto-switched active node: %s -> %s (reason=stream_error)", oldName, newName)
+	}
+	m.triggerRateLimitedProbe()
 }
 
 // recordFailoverOutcome attributes dial/first-exchange results without falsely penalizing nodes on universal failures.
@@ -827,6 +901,9 @@ func (m *Manager) recordFailoverOutcome(failed []dialCandidate, succeeded *dialC
 	}
 	m.mu.Unlock()
 
+	if len(failed) > 0 {
+		log.Printf("[outbound] request failover succeeded: %s -> %s (latency=%dms)", formatCandidateLabel(failed[0]), formatCandidateLabel(*succeeded), latencyMs)
+	}
 	if switched {
 		m.CloseIdleConnections()
 		log.Printf("[outbound] auto-switched active node: %s -> %s (reason=failover)", oldName, newName)

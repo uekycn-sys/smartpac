@@ -3,6 +3,7 @@ package outbound
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -12,8 +13,21 @@ import (
 const (
 	failoverMaxTLSRecordBytes  = 16389 // 5-byte TLS record header + 16384 max plaintext fragment
 	failoverMaxInitialPlainBuf = 16384
-	serverSpeaksFirstWait      = 150 * time.Millisecond
+	serverSpeaksFirstWait      = 300 * time.Millisecond
 )
+
+func isClientSpeaksFirstPort(addr string) bool {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	switch port {
+	case "80", "443", "8080", "8443":
+		return true
+	default:
+		return false
+	}
+}
 
 type failoverConnBox struct {
 	conn net.Conn
@@ -38,9 +52,10 @@ type failoverConn struct {
 	failedCands      []dialCandidate
 	backups          []dialCandidate
 
-	fastPath     atomic.Bool
-	hasFirstResp atomic.Bool
-	connPtr      atomic.Pointer[failoverConnBox]
+	fastPath          atomic.Bool
+	hasFirstResp      atomic.Bool
+	streamErrReported atomic.Bool
+	connPtr           atomic.Pointer[failoverConnBox]
 
 	firstWriteDone chan struct{}
 	doneOnce       sync.Once
@@ -52,6 +67,7 @@ type failoverConn struct {
 	mu      sync.Mutex
 
 	activeConn net.Conn
+	activeCand dialCandidate
 	writeBuf   []byte
 	firstResp  []byte
 	initErr    error
@@ -82,6 +98,7 @@ func newFailoverConn(
 		dialCtx:          dialCtx,
 		dialCancel:       dialCancel,
 		activeConn:       initialConn,
+		activeCand:       initialCand,
 	}
 	fc.connPtr.Store(&failoverConnBox{conn: initialConn})
 	return fc
@@ -92,6 +109,26 @@ func (c *failoverConn) getActiveConn() net.Conn {
 		return box.conn
 	}
 	return nil
+}
+
+func (c *failoverConn) isClosed() bool {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	return closed
+}
+
+func (c *failoverConn) reportStreamError(err error) {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || c.isClosed() {
+		return
+	}
+	if !c.streamErrReported.CompareAndSwap(false, true) {
+		return
+	}
+	c.mu.Lock()
+	cand := c.activeCand
+	c.mu.Unlock()
+	c.mgr.recordStreamFailure(cand, err)
 }
 
 func (c *failoverConn) finishFirstWrite(err error) {
@@ -114,7 +151,11 @@ func (c *failoverConn) Write(p []byte) (int, error) {
 		if conn == nil {
 			return 0, net.ErrClosed
 		}
-		return conn.Write(p)
+		n, err := conn.Write(p)
+		if err != nil {
+			c.reportStreamError(err)
+		}
+		return n, err
 	}
 
 	c.writeMu.Lock()
@@ -125,7 +166,11 @@ func (c *failoverConn) Write(p []byte) (int, error) {
 		if conn == nil {
 			return 0, net.ErrClosed
 		}
-		return conn.Write(p)
+		n, err := conn.Write(p)
+		if err != nil {
+			c.reportStreamError(err)
+		}
+		return n, err
 	}
 
 	c.mu.Lock()
@@ -159,24 +204,189 @@ func (c *failoverConn) Write(p []byte) (int, error) {
 	return c.exchangeWithFailoverLocked(curConn, c.writeBuf, false, len(p))
 }
 
+type exchangeOutcome struct {
+	cand      dialCandidate
+	conn      net.Conn
+	resp      []byte
+	n         int
+	latencyMs int64
+	err       error
+}
+
+func (c *failoverConn) computeHedgeDelay() time.Duration {
+	delay := c.firstByteTimeout / 2
+	if delay > 1200*time.Millisecond {
+		delay = 1200 * time.Millisecond
+	}
+	if c.mgr != nil && c.initialCand.node != nil && c.mgr.isNodeDegraded(c.initialCand.node) {
+		degradedDelay := c.firstByteTimeout / 3
+		if degradedDelay > 600*time.Millisecond {
+			degradedDelay = 600 * time.Millisecond
+		}
+		if degradedDelay < delay {
+			delay = degradedDelay
+		}
+	}
+	if delay < 150*time.Millisecond {
+		delay = 150 * time.Millisecond
+	}
+	if delay > 1500*time.Millisecond {
+		delay = 1500 * time.Millisecond
+	}
+	return delay
+}
+
 func (c *failoverConn) exchangeWithFailoverLocked(curConn net.Conn, payload []byte, requireTLS bool, currentLen int) (int, error) {
 	failed := append([]dialCandidate(nil), c.failedCands...)
 	cand := c.initialCand
 	conn := curConn
 
 	attemptStart := time.Now()
-	resp, n, err := c.tryExchange(conn, payload, requireTLS)
-	if err == nil {
-		latencyMs := time.Since(attemptStart).Milliseconds()
-		c.mgr.recordFailoverOutcome(failed, &cand, latencyMs)
-		return c.commitSuccessLocked(conn, resp[:n], currentLen)
+	primaryCh := make(chan exchangeOutcome, 1)
+	go func() {
+		resp, n, err := c.tryExchange(conn, payload, requireTLS)
+		primaryCh <- exchangeOutcome{
+			cand:      cand,
+			conn:      conn,
+			resp:      resp,
+			n:         n,
+			latencyMs: time.Since(attemptStart).Milliseconds(),
+			err:       err,
+		}
+	}()
+
+	drainOutcome := func(ch <-chan exchangeOutcome) {
+		go func() {
+			r := <-ch
+			if r.conn != nil {
+				_ = r.conn.Close()
+			}
+		}()
 	}
 
-	// Primary first-exchange failed; try backup candidates sequentially.
-	_ = conn.Close()
-	failed = append(failed, cand)
+	var primaryErr error
+	nextBackupIdx := 0
 
-	for _, backup := range c.backups {
+	if len(c.backups) == 0 {
+		select {
+		case <-c.dialCtx.Done():
+			_ = conn.Close()
+			drainOutcome(primaryCh)
+			c.finishFirstWrite(net.ErrClosed)
+			return 0, net.ErrClosed
+		case res := <-primaryCh:
+			if res.err == nil {
+				c.mgr.recordFailoverOutcome(failed, &cand, res.latencyMs)
+				return c.commitSuccessLocked(conn, cand, res.resp[:res.n], currentLen)
+			}
+			primaryErr = res.err
+			_ = conn.Close()
+			failed = append(failed, cand)
+		}
+	} else {
+		hedgeDelay := c.computeHedgeDelay()
+		timer := time.NewTimer(hedgeDelay)
+		hedged := false
+
+		select {
+		case <-c.dialCtx.Done():
+			timer.Stop()
+			_ = conn.Close()
+			drainOutcome(primaryCh)
+			c.finishFirstWrite(net.ErrClosed)
+			return 0, net.ErrClosed
+		case res := <-primaryCh:
+			timer.Stop()
+			if res.err == nil {
+				c.mgr.recordFailoverOutcome(failed, &cand, res.latencyMs)
+				return c.commitSuccessLocked(conn, cand, res.resp[:res.n], currentLen)
+			}
+			primaryErr = res.err
+			_ = conn.Close()
+			failed = append(failed, cand)
+		case <-timer.C:
+			hedged = true
+		}
+
+		if hedged {
+			hedgeCand := c.backups[0]
+			nextBackupIdx = 1
+			hedgeCh := make(chan exchangeOutcome, 1)
+			go func() {
+				dialCtx, cancel := context.WithTimeout(c.dialCtx, c.firstByteTimeout)
+				bStart := time.Now()
+				bConn, bErr := c.mgr.dialCandidateDirect(dialCtx, hedgeCand, "tcp", c.targetAddr)
+				cancel()
+				if bErr != nil {
+					hedgeCh <- exchangeOutcome{cand: hedgeCand, err: bErr}
+					return
+				}
+				bResp, bN, exErr := c.tryExchange(bConn, payload, requireTLS)
+				if exErr != nil {
+					_ = bConn.Close()
+					hedgeCh <- exchangeOutcome{cand: hedgeCand, err: exErr}
+					return
+				}
+				hedgeCh <- exchangeOutcome{
+					cand:      hedgeCand,
+					conn:      bConn,
+					resp:      bResp,
+					n:         bN,
+					latencyMs: time.Since(bStart).Milliseconds(),
+				}
+			}()
+
+			primaryDone, hedgeDone := false, false
+			for !primaryDone || !hedgeDone {
+				var pCh, hCh <-chan exchangeOutcome
+				if !primaryDone {
+					pCh = primaryCh
+				}
+				if !hedgeDone {
+					hCh = hedgeCh
+				}
+				select {
+				case <-c.dialCtx.Done():
+					_ = conn.Close()
+					if !primaryDone {
+						drainOutcome(primaryCh)
+					}
+					if !hedgeDone {
+						drainOutcome(hedgeCh)
+					}
+					c.finishFirstWrite(net.ErrClosed)
+					return 0, net.ErrClosed
+				case res := <-pCh:
+					primaryDone = true
+					if res.err == nil {
+						if !hedgeDone {
+							drainOutcome(hedgeCh)
+						}
+						c.mgr.recordFailoverOutcome(failed, &cand, res.latencyMs)
+						return c.commitSuccessLocked(conn, cand, res.resp[:res.n], currentLen)
+					}
+					primaryErr = res.err
+					_ = conn.Close()
+					failed = append(failed, cand)
+				case res := <-hCh:
+					hedgeDone = true
+					if res.err == nil {
+						_ = conn.Close()
+						if !primaryDone {
+							drainOutcome(primaryCh)
+						}
+						failed = append(failed, cand)
+						c.mgr.recordFailoverOutcome(failed, &hedgeCand, res.latencyMs)
+						return c.commitSuccessLocked(res.conn, hedgeCand, res.resp[:res.n], currentLen)
+					}
+					failed = append(failed, hedgeCand)
+				}
+			}
+		}
+	}
+
+	// Sequential fallback for any remaining backup candidates.
+	for _, backup := range c.backups[nextBackupIdx:] {
 		c.mu.Lock()
 		closed := c.closed
 		c.mu.Unlock()
@@ -203,7 +413,7 @@ func (c *failoverConn) exchangeWithFailoverLocked(curConn net.Conn, payload []by
 
 		latencyMs := time.Since(bStart).Milliseconds()
 		c.mgr.recordFailoverOutcome(failed, &backup, latencyMs)
-		return c.commitSuccessLocked(bConn, bResp[:bN], currentLen)
+		return c.commitSuccessLocked(bConn, backup, bResp[:bN], currentLen)
 	}
 
 	// Every attempted candidate failed (universal failure).
@@ -211,8 +421,8 @@ func (c *failoverConn) exchangeWithFailoverLocked(curConn net.Conn, payload []by
 	c.mu.Lock()
 	c.writeBuf = nil
 	c.mu.Unlock()
-	c.finishFirstWrite(err)
-	return 0, err
+	c.finishFirstWrite(primaryErr)
+	return 0, primaryErr
 }
 
 func (c *failoverConn) tryExchange(conn net.Conn, payload []byte, requireTLS bool) ([]byte, int, error) {
@@ -235,7 +445,7 @@ func (c *failoverConn) tryExchange(conn net.Conn, payload []byte, requireTLS boo
 	return resp, n, nil
 }
 
-func (c *failoverConn) commitSuccessLocked(conn net.Conn, firstResp []byte, currentLen int) (int, error) {
+func (c *failoverConn) commitSuccessLocked(conn net.Conn, cand dialCandidate, firstResp []byte, currentLen int) (int, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -244,6 +454,7 @@ func (c *failoverConn) commitSuccessLocked(conn net.Conn, firstResp []byte, curr
 		return 0, net.ErrClosed
 	}
 	c.activeConn = conn
+	c.activeCand = cand
 	c.connPtr.Store(&failoverConnBox{conn: conn})
 	c.firstResp = append([]byte(nil), firstResp...)
 	c.hasFirstResp.Store(true)
@@ -260,26 +471,36 @@ func (c *failoverConn) Read(p []byte) (int, error) {
 		if conn == nil {
 			return 0, net.ErrClosed
 		}
-		return conn.Read(p)
+		n, err := conn.Read(p)
+		if err != nil {
+			c.reportStreamError(err)
+		}
+		return n, err
 	}
 
-	// Wait briefly for Write() to arrive; if server speaks first (e.g. SSH/SMTP),
-	// transition cleanly to passthrough without deadlocking.
-	select {
-	case <-c.firstWriteDone:
-	case <-time.After(serverSpeaksFirstWait):
-		if !c.fastPath.Load() {
-			c.writeMu.Lock()
+	if isClientSpeaksFirstPort(c.targetAddr) {
+		// HTTP/HTTPS clients always speak first; do not bypass failover while waiting
+		// for a delayed/preconnect browser ClientHello.
+		<-c.firstWriteDone
+	} else {
+		// Wait briefly for Write() to arrive; if server speaks first (e.g. SSH/SMTP),
+		// transition cleanly to passthrough without deadlocking.
+		select {
+		case <-c.firstWriteDone:
+		case <-time.After(serverSpeaksFirstWait):
 			if !c.fastPath.Load() {
-				c.mu.Lock()
-				bufEmpty := len(c.writeBuf) == 0
-				c.mu.Unlock()
-				if bufEmpty {
-					c.finishFirstWrite(nil)
+				c.writeMu.Lock()
+				if !c.fastPath.Load() {
+					c.mu.Lock()
+					bufEmpty := len(c.writeBuf) == 0
+					c.mu.Unlock()
+					if bufEmpty {
+						c.finishFirstWrite(nil)
+					}
 				}
+				c.writeMu.Unlock()
+				<-c.firstWriteDone
 			}
-			c.writeMu.Unlock()
-			<-c.firstWriteDone
 		}
 	}
 
@@ -310,7 +531,11 @@ func (c *failoverConn) Read(p []byte) (int, error) {
 	if conn == nil {
 		return 0, net.ErrClosed
 	}
-	return conn.Read(p)
+	n, err := conn.Read(p)
+	if err != nil {
+		c.reportStreamError(err)
+	}
+	return n, err
 }
 
 func (c *failoverConn) Close() error {

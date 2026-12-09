@@ -557,3 +557,262 @@ func TestAutoSelectDisabledAndLiveStreamPreservation(t *testing.T) {
 		t.Fatalf("live stream on previous node should be preserved during auto-switch: %v", err)
 	}
 }
+
+func TestHTTPSDelayedClientHelloDoesNotBypassFailover(t *testing.T) {
+	hello := buildTestTLSRecord(0x16, 120, 0xAA)
+	serverHello := buildTestTLSRecord(0x16, 48, 0xBB)
+
+	m := newTestManagerWithNodes([]*managedNode{
+		{
+			name: "GCE-Hysteria2",
+			outbound: &stubOutbound{
+				name: "GCE-Hysteria2",
+				dialFunc: func(_ context.Context, _, _ string) (net.Conn, error) {
+					c1, c2 := net.Pipe()
+					go func() {
+						buf := make([]byte, len(hello))
+						_, _ = io.ReadFull(c2, buf)
+						_ = c2.Close()
+					}()
+					return c1, nil
+				},
+			},
+		},
+		{
+			name: "bpb",
+			outbound: &stubOutbound{
+				name: "bpb",
+				dialFunc: func(_ context.Context, _, _ string) (net.Conn, error) {
+					c1, c2 := net.Pipe()
+					go func() {
+						defer c2.Close()
+						buf := make([]byte, len(hello))
+						if _, err := io.ReadFull(c2, buf); err != nil {
+							return
+						}
+						_, _ = c2.Write(serverHello)
+					}()
+					return c1, nil
+				},
+			},
+		},
+	}, "GCE-Hysteria2")
+
+	conn, err := m.DialContext(context.Background(), "tcp", "www.google.com:443")
+	if err != nil {
+		t.Fatalf("DialContext failed: %v", err)
+	}
+	defer conn.Close()
+
+	type readRes struct {
+		data []byte
+		err  error
+	}
+	readCh := make(chan readRes, 1)
+	go func() {
+		got := make([]byte, len(serverHello))
+		_, err := io.ReadFull(conn, got)
+		readCh <- readRes{data: got, err: err}
+	}()
+
+	// Exceed the old 150ms serverSpeaksFirstWait before sending ClientHello.
+	time.Sleep(220 * time.Millisecond)
+	if _, err := conn.Write(hello); err != nil {
+		t.Fatalf("Write hello failed: %v", err)
+	}
+
+	res := <-readCh
+	if res.err != nil || !bytes.Equal(res.data, serverHello) {
+		t.Fatalf("expected failover ServerHello despite delayed ClientHello, got err=%v", res.err)
+	}
+	if st := m.AutoSelectStatus(); st.FailoverCount != 1 {
+		t.Fatalf("FailoverCount = %d, want 1", st.FailoverCount)
+	}
+}
+
+func TestHedgedParallelFailoverOnStalledPrimary(t *testing.T) {
+	hello := buildTestTLSRecord(0x16, 96, 0xCC)
+	serverHello := buildTestTLSRecord(0x16, 48, 0xDD)
+
+	m := newTestManagerWithNodes([]*managedNode{
+		{
+			name: "GCE-Hysteria2",
+			outbound: &stubOutbound{
+				name: "GCE-Hysteria2",
+				dialFunc: func(_ context.Context, _, _ string) (net.Conn, error) {
+					c1, c2 := net.Pipe()
+					go func() {
+						defer c2.Close()
+						buf := make([]byte, len(hello))
+						_, _ = io.ReadFull(c2, buf)
+						time.Sleep(2 * time.Second)
+					}()
+					return c1, nil
+				},
+			},
+		},
+		{
+			name: "bpb",
+			outbound: &stubOutbound{
+				name: "bpb",
+				dialFunc: func(_ context.Context, _, _ string) (net.Conn, error) {
+					c1, c2 := net.Pipe()
+					go func() {
+						defer c2.Close()
+						buf := make([]byte, len(hello))
+						if _, err := io.ReadFull(c2, buf); err != nil {
+							return
+						}
+						time.Sleep(20 * time.Millisecond)
+						_, _ = c2.Write(serverHello)
+					}()
+					return c1, nil
+				},
+			},
+		},
+	}, "GCE-Hysteria2")
+	m.autoSelect.FailoverTimeout = 1200 * time.Millisecond
+
+	start := time.Now()
+	conn, err := m.DialContext(context.Background(), "tcp", "www.google.com:443")
+	if err != nil {
+		t.Fatalf("DialContext failed: %v", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.Write(hello); err != nil {
+		t.Fatalf("Write hello failed: %v", err)
+	}
+	got := make([]byte, len(serverHello))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("Read ServerHello failed: %v", err)
+	}
+	elapsed := time.Since(start)
+	if !bytes.Equal(got, serverHello) {
+		t.Fatalf("ServerHello mismatch")
+	}
+	if elapsed >= 900*time.Millisecond {
+		t.Fatalf("hedged failover took too long (%v), want < 900ms", elapsed)
+	}
+	if st := m.AutoSelectStatus(); st.FailoverCount != 1 {
+		t.Fatalf("FailoverCount = %d, want 1", st.FailoverCount)
+	}
+}
+
+type midStreamErrConn struct {
+	net.Conn
+	readErr error
+}
+
+func (c *midStreamErrConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil && c.readErr != nil {
+		return n, c.readErr
+	}
+	return n, err
+}
+
+func TestMidStreamFailureTriggersHealthPenaltyAndSwitch(t *testing.T) {
+	hello := buildTestTLSRecord(0x16, 64, 0xEE)
+	serverHello := buildTestTLSRecord(0x16, 32, 0xFF)
+
+	hy2Node := &managedNode{
+		name: "GCE-Hysteria2",
+		outbound: &stubOutbound{
+			name: "GCE-Hysteria2",
+			dialFunc: func(_ context.Context, _, _ string) (net.Conn, error) {
+				c1, c2 := net.Pipe()
+				go func() {
+					buf := make([]byte, len(hello))
+					if _, err := io.ReadFull(c2, buf); err != nil {
+						_ = c2.Close()
+						return
+					}
+					_, _ = c2.Write(serverHello)
+					// Wait briefly, then drop mid-stream after handshake succeeds.
+					req := make([]byte, 4)
+					_, _ = io.ReadFull(c2, req)
+					_ = c2.Close()
+				}()
+				return &midStreamErrConn{Conn: c1, readErr: errors.New("quic stream reset")}, nil
+			},
+		},
+	}
+	bpbNode := &managedNode{
+		name: "bpb",
+		outbound: &stubOutbound{
+			name: "bpb",
+			dialFunc: func(_ context.Context, _, _ string) (net.Conn, error) {
+				return newEchoHTTPPipeConn("HTTP/1.1 200 OK\r\n\r\n"), nil
+			},
+		},
+	}
+
+	m := newTestManagerWithNodes([]*managedNode{hy2Node, bpbNode}, "GCE-Hysteria2")
+	now := time.Now()
+	m.mu.Lock()
+	for i := 0; i < 3; i++ {
+		hy2Node.health.recordSuccess(200, now.Add(-time.Duration(3-i)*time.Second))
+		bpbNode.health.recordSuccess(350, now.Add(-time.Duration(3-i)*time.Second))
+	}
+	m.mu.Unlock()
+
+	for attempt := 0; attempt < 2; attempt++ {
+		conn, err := m.DialContext(context.Background(), "tcp", "www.google.com:443")
+		if err != nil {
+			t.Fatalf("attempt %d DialContext failed: %v", attempt, err)
+		}
+		if _, err := conn.Write(hello); err != nil {
+			t.Fatalf("attempt %d Write hello failed: %v", attempt, err)
+		}
+		got := make([]byte, len(serverHello))
+		if _, err := io.ReadFull(conn, got); err != nil {
+			t.Fatalf("attempt %d Read ServerHello failed: %v", attempt, err)
+		}
+		if _, err := conn.Write([]byte("ping")); err != nil {
+			t.Fatalf("attempt %d Write ping failed: %v", attempt, err)
+		}
+		resp := make([]byte, 16)
+		if _, err := conn.Read(resp); err == nil {
+			t.Fatalf("attempt %d expected mid-stream read error", attempt)
+		}
+		_ = conn.Close()
+	}
+
+	st := m.AutoSelectStatus()
+	if st.ActiveNode != "bpb" {
+		t.Fatalf("ActiveNode = %q, want bpb after mid-stream failures", st.ActiveNode)
+	}
+	if hy2Node.health.consecutiveFails < 1 {
+		t.Fatalf("hy2 consecutiveFails = %d, want >= 1", hy2Node.health.consecutiveFails)
+	}
+}
+
+func TestStableActiveNodeNotYankedForPingOnly(t *testing.T) {
+	bpbNode := &managedNode{
+		name:     "bpb",
+		outbound: &stubOutbound{name: "bpb"},
+	}
+	hy2Node := &managedNode{
+		name:     "GCE-Hysteria2",
+		outbound: &stubOutbound{name: "GCE-Hysteria2"},
+	}
+	m := newTestManagerWithNodes([]*managedNode{bpbNode, hy2Node}, "bpb")
+
+	now := time.Now()
+	m.mu.Lock()
+	for i := 0; i < 5; i++ {
+		bpbNode.health.recordSuccess(750, now.Add(-time.Duration(5-i)*time.Second))
+		hy2Node.health.recordSuccess(200, now.Add(-time.Duration(5-i)*time.Second))
+	}
+	changed, oldName, newName := m.evaluateAutoSwitchLocked("probe", now)
+	active := m.activeName
+	m.mu.Unlock()
+
+	if changed {
+		t.Fatalf("expected stable active node bpb not to switch solely for ping (%s -> %s)", oldName, newName)
+	}
+	if active != "bpb" {
+		t.Fatalf("activeName = %q, want bpb", active)
+	}
+}
