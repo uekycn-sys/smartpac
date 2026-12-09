@@ -788,14 +788,16 @@ func (m *Manager) evaluateAutoSwitchLocked(reason string, now time.Time) (change
 	return true, oldName, newName
 }
 
-func (m *Manager) isNodeDegraded(node *managedNode) bool {
+func (m *Manager) nodeHedgeHints(node *managedNode) (avgMs int64, jitterMs int64, degraded bool) {
 	if node == nil {
-		return false
+		return 0, 0, false
 	}
 	m.mu.RLock()
-	degraded := node.health.consecutiveFails > 0 || node.health.healthState == "degraded" || node.health.healthState == "cooldown"
+	avgMs = node.health.avgLatencyMs
+	jitterMs = node.health.jitterMs
+	degraded = node.health.consecutiveFails > 0 || node.health.healthState == "degraded" || node.health.healthState == "cooldown"
 	m.mu.RUnlock()
-	return degraded
+	return avgMs, jitterMs, degraded
 }
 
 func formatCandidateLabel(c dialCandidate) string {
@@ -908,4 +910,39 @@ func (m *Manager) recordFailoverOutcome(failed []dialCandidate, succeeded *dialC
 		m.CloseIdleConnections()
 		log.Printf("[outbound] auto-switched active node: %s -> %s (reason=failover)", oldName, newName)
 	}
+}
+
+// recordHedgeWin records a hedged race victory where the backup responded before the primary
+// errored or timed out. Only prior hard failures are penalized; the slower primary is not
+// marked as failed so healthy higher-latency nodes do not ping-pong.
+func (m *Manager) recordHedgeWin(priorFailed []dialCandidate, slowPrimary dialCandidate, winner dialCandidate, latencyMs int64) {
+	now := time.Now()
+	cf := m.cfProvider
+
+	if cf != nil {
+		for _, f := range priorFailed {
+			if f.overrideIP != "" {
+				cf.ReportFailure(f.overrideIP)
+			}
+		}
+		if winner.overrideIP != "" {
+			cf.ReportSuccess(winner.overrideIP)
+		}
+	}
+
+	m.mu.Lock()
+	if m.networkHealth == "all_proxies_down" || m.networkHealth == "local_offline" {
+		m.networkHealth = "ok"
+	}
+	for _, f := range priorFailed {
+		if f.node == winner.node {
+			continue
+		}
+		f.node.health.recordFailure(now)
+	}
+	winner.node.health.recordSuccess(latencyMs, now)
+	m.failoverCount.Add(1)
+	m.mu.Unlock()
+
+	log.Printf("[outbound] hedged failover won: %s (slow) -> %s (latency=%dms)", formatCandidateLabel(slowPrimary), formatCandidateLabel(winner), latencyMs)
 }

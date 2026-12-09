@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -118,8 +119,20 @@ func (c *failoverConn) isClosed() bool {
 	return closed
 }
 
+func isBenignStreamClose(err error) bool {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	if (strings.Contains(msg, "canceled by remote") || strings.Contains(msg, "reset by remote")) &&
+		(strings.HasSuffix(msg, "with error code 0") || strings.HasSuffix(msg, "with error code 0x0")) {
+		return true
+	}
+	return false
+}
+
 func (c *failoverConn) reportStreamError(err error) {
-	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || c.isClosed() {
+	if isBenignStreamClose(err) || c.isClosed() {
 		return
 	}
 	if !c.streamErrReported.CompareAndSwap(false, true) {
@@ -218,20 +231,32 @@ func (c *failoverConn) computeHedgeDelay() time.Duration {
 	if delay > 1200*time.Millisecond {
 		delay = 1200 * time.Millisecond
 	}
-	if c.mgr != nil && c.initialCand.node != nil && c.mgr.isNodeDegraded(c.initialCand.node) {
-		degradedDelay := c.firstByteTimeout / 3
-		if degradedDelay > 600*time.Millisecond {
-			degradedDelay = 600 * time.Millisecond
-		}
-		if degradedDelay < delay {
-			delay = degradedDelay
+	if c.mgr != nil && c.initialCand.node != nil {
+		avgMs, jitterMs, degraded := c.mgr.nodeHedgeHints(c.initialCand.node)
+		if degraded {
+			degradedDelay := c.firstByteTimeout / 3
+			if degradedDelay > 600*time.Millisecond {
+				degradedDelay = 600 * time.Millisecond
+			}
+			if degradedDelay < delay {
+				delay = degradedDelay
+			}
+		} else if avgMs > 0 {
+			adaptive := time.Duration(avgMs+jitterMs) * time.Millisecond
+			if adaptive > delay {
+				delay = adaptive
+			}
+			maxCap := c.firstByteTimeout * 3 / 4
+			if maxCap > 2200*time.Millisecond {
+				maxCap = 2200 * time.Millisecond
+			}
+			if delay > maxCap {
+				delay = maxCap
+			}
 		}
 	}
 	if delay < 150*time.Millisecond {
 		delay = 150 * time.Millisecond
-	}
-	if delay > 1500*time.Millisecond {
-		delay = 1500 * time.Millisecond
 	}
 	return delay
 }
@@ -374,9 +399,10 @@ func (c *failoverConn) exchangeWithFailoverLocked(curConn net.Conn, payload []by
 						_ = conn.Close()
 						if !primaryDone {
 							drainOutcome(primaryCh)
+							c.mgr.recordHedgeWin(failed, cand, hedgeCand, res.latencyMs)
+						} else {
+							c.mgr.recordFailoverOutcome(failed, &hedgeCand, res.latencyMs)
 						}
-						failed = append(failed, cand)
-						c.mgr.recordFailoverOutcome(failed, &hedgeCand, res.latencyMs)
 						return c.commitSuccessLocked(res.conn, hedgeCand, res.resp[:res.n], currentLen)
 					}
 					failed = append(failed, hedgeCand)
