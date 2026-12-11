@@ -24,8 +24,8 @@ const (
 	switchDwellDuration     = 120 * time.Second
 	qualitySwitchMargin     = 15.0
 	universalFailProbeDelay = 10 * time.Second
-	streamFailWindow        = 25 * time.Second
-	streamFailThreshold     = 4
+	streamFailWindow        = 20 * time.Second
+	streamFailThreshold     = 2
 	maxConcurrentHedges     = 3
 	hedgeSwitchThreshold    = 5
 )

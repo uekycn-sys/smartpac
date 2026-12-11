@@ -103,7 +103,7 @@ func ParseURI(rawURI string) (*Config, error) {
 		return nil, fmt.Errorf("unsupported hysteria2 obfs %q (supported: salamander)", obfsType)
 	}
 
-	hopInterval := 15 * time.Second
+	hopInterval := 30 * time.Second
 	hopCustom := false
 	if rawHop := strings.TrimSpace(q.Get("hopInterval")); rawHop != "" {
 		if d, err := time.ParseDuration(rawHop); err == nil && d >= 5*time.Second {

@@ -49,20 +49,20 @@ func (o *slowEchoOutbound) DialContextWithIP(ctx context.Context, network, addre
 	return o.DialContext(ctx, network, address)
 }
 func (o *slowEchoOutbound) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	o.dialCount.Add(1)
 	c1, c2 := net.Pipe()
 	go func() {
 		defer c2.Close()
+		_ = c2.SetDeadline(time.Now().Add(5 * time.Second))
 		buf := make([]byte, 64)
 		n, err := c2.Read(buf)
 		if err != nil || n == 0 {
 			return
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(o.delay):
-		}
+		time.Sleep(o.delay)
 		_, _ = c2.Write([]byte("OK"))
 	}()
 	return c1, nil

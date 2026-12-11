@@ -874,6 +874,7 @@ func (m *Manager) runScanWithEscalation(ctx context.Context, poolOnly, allowEsca
 			m.updatePoolLocked(nil, testedSet, now, false)
 		}
 		if allowEscalate && ctx.Err() == nil {
+			m.boostPeakScanOptionsLocked()
 			m.scanPhase = "edge"
 			m.mu.Unlock()
 			log.Printf("[cfip] pool scan found 0 reachable IPs, escalating to full CIDR scan")
@@ -1197,6 +1198,7 @@ func (m *Manager) runScanWithEscalation(ctx context.Context, poolOnly, allowEsca
 	if poolOnly && allowEscalate && ctx.Err() == nil && shouldEscalatePoolScan(finalResults) {
 		m.mu.Lock()
 		m.updatePoolLocked(allResults, testedSet, now, proxyDialer != nil)
+		m.boostPeakScanOptionsLocked()
 		m.scanPhase = "edge"
 		m.mu.Unlock()
 		log.Printf("[cfip] pool scan yielded degraded/insufficient IPs (count=%d), escalating to full CIDR scan", len(finalResults))
@@ -1262,6 +1264,18 @@ func (m *Manager) runScanWithEscalation(ctx context.Context, poolOnly, allowEsca
 	}
 	if newIP != "" {
 		m.emitIPChange(oldIP, newIP, changeReason, cb, cbDetailed)
+	}
+}
+
+func (m *Manager) boostPeakScanOptionsLocked() {
+	if m.opts.SampleCount < 256 {
+		m.opts.SampleCount = 256
+	}
+	if m.opts.Concurrency < 64 {
+		m.opts.Concurrency = 64
+	}
+	if m.opts.Timeout < 2200*time.Millisecond {
+		m.opts.Timeout = 2200 * time.Millisecond
 	}
 }
 

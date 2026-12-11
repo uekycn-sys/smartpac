@@ -307,13 +307,13 @@ func (c *Config) normalizeDefaults() {
 		c.CFOptimize = &CFOptimizeConfig{}
 	}
 	if c.CFOptimize.SampleCount <= 0 {
-		c.CFOptimize.SampleCount = 256
+		c.CFOptimize.SampleCount = 208
 	}
 	if c.CFOptimize.Concurrency <= 0 {
-		c.CFOptimize.Concurrency = 64
+		c.CFOptimize.Concurrency = 48
 	}
 	if c.CFOptimize.TimeoutMs <= 0 {
-		c.CFOptimize.TimeoutMs = 2200
+		c.CFOptimize.TimeoutMs = 1800
 	}
 	if c.CFOptimize.TopCount <= 0 {
 		c.CFOptimize.TopCount = 15
