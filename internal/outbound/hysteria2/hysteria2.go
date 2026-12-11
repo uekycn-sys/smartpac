@@ -83,6 +83,7 @@ func buildClientConfig(cfg *Config) (*client.Config, error) {
 		connFactory = &hyConnFactory{
 			hopAddr:      hopAddr,
 			hopInterval:  cfg.HopInterval,
+			hopCustom:    cfg.HopIntervalCustom,
 			obfsType:     cfg.Obfs,
 			obfsPassword: cfg.ObfsPassword,
 		}
@@ -127,8 +128,12 @@ func buildClientConfig(cfg *Config) (*client.Config, error) {
 		TLSConfig:   tlsCfg,
 		FastOpen:    cfg.FastOpen,
 		QUICConfig: client.QUICConfig{
-			MaxIdleTimeout:  30 * time.Second,
-			KeepAlivePeriod: 10 * time.Second,
+			InitialStreamReceiveWindow:     8 * 1024 * 1024,
+			MaxStreamReceiveWindow:         16 * 1024 * 1024,
+			InitialConnectionReceiveWindow: 16 * 1024 * 1024,
+			MaxConnectionReceiveWindow:     32 * 1024 * 1024,
+			MaxIdleTimeout:                 45 * time.Second,
+			KeepAlivePeriod:                5 * time.Second,
 		},
 	}
 	if cfg.UpBps > 0 || cfg.DownBps > 0 {
@@ -143,6 +148,7 @@ func buildClientConfig(cfg *Config) (*client.Config, error) {
 type hyConnFactory struct {
 	hopAddr      *udphop.UDPHopAddr
 	hopInterval  time.Duration
+	hopCustom    bool
 	obfsType     string
 	obfsPassword string
 }
@@ -155,13 +161,15 @@ func (f *hyConnFactory) New(addr net.Addr) (net.PacketConn, error) {
 	var pc net.PacketConn
 	var err error
 	if hopAddr, ok := addr.(*udphop.UDPHopAddr); ok {
-		interval := f.hopInterval
-		if interval < 5*time.Second {
-			interval = 30 * time.Second
+		minHop := 10 * time.Second
+		maxHop := 20 * time.Second
+		if f.hopCustom && f.hopInterval >= 5*time.Second {
+			minHop = f.hopInterval
+			maxHop = f.hopInterval
 		}
 		pc, err = udphop.NewUDPHopPacketConn(
 			hopAddr,
-			udphop.HopIntervalConfig{Min: interval, Max: interval},
+			udphop.HopIntervalConfig{Min: minHop, Max: maxHop},
 			listenUDP,
 		)
 	} else {
@@ -340,6 +348,9 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 				if reused && attempt == 0 && ctx.Err() == nil {
 					continue
 				}
+			} else if r.err != nil && reused && attempt == 0 && ctx.Err() == nil {
+				o.invalidateClient(c)
+				continue
 			}
 			return r.conn, r.err
 		}

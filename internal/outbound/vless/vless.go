@@ -36,7 +36,7 @@ const (
 	defaultDialWait      = 15 * time.Second
 )
 
-var tcpHedgeDelay = 280 * time.Millisecond
+var tcpHedgeDelay = 450 * time.Millisecond
 
 // CFIPResolver provides Cloudflare optimal edge IP resolution and health feedback.
 type CFIPResolver interface {

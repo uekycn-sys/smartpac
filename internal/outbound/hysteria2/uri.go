@@ -22,10 +22,11 @@ type Config struct {
 	SNI          string
 	Insecure     bool
 	PinSHA256    []byte
-	Obfs         string
-	ObfsPassword string
-	HopInterval  time.Duration
-	UpBps        uint64
+	Obfs              string
+	ObfsPassword      string
+	HopInterval       time.Duration
+	HopIntervalCustom bool
+	UpBps             uint64
 	DownBps      uint64
 	FastOpen     bool
 }
@@ -102,10 +103,12 @@ func ParseURI(rawURI string) (*Config, error) {
 		return nil, fmt.Errorf("unsupported hysteria2 obfs %q (supported: salamander)", obfsType)
 	}
 
-	hopInterval := 30 * time.Second
+	hopInterval := 15 * time.Second
+	hopCustom := false
 	if rawHop := strings.TrimSpace(q.Get("hopInterval")); rawHop != "" {
 		if d, err := time.ParseDuration(rawHop); err == nil && d >= 5*time.Second {
 			hopInterval = d
+			hopCustom = true
 		}
 	}
 
@@ -144,10 +147,11 @@ func ParseURI(rawURI string) (*Config, error) {
 		SNI:          sni,
 		Insecure:     insecure,
 		PinSHA256:    pinBytes,
-		Obfs:         obfsType,
-		ObfsPassword: obfsPass,
-		HopInterval:  hopInterval,
-		UpBps:        upBps,
+		Obfs:              obfsType,
+		ObfsPassword:      obfsPass,
+		HopInterval:       hopInterval,
+		HopIntervalCustom: hopCustom,
+		UpBps:             upBps,
 		DownBps:      downBps,
 		FastOpen:     fastOpen,
 	}, nil

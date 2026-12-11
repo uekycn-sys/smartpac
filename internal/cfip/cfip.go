@@ -100,13 +100,13 @@ type Options struct {
 
 func (o Options) withDefaults() Options {
 	if o.SampleCount <= 0 {
-		o.SampleCount = 208
+		o.SampleCount = 256
 	}
 	if o.Concurrency <= 0 {
-		o.Concurrency = 48
+		o.Concurrency = 64
 	}
 	if o.Timeout <= 0 {
-		o.Timeout = 1800 * time.Millisecond
+		o.Timeout = 2200 * time.Millisecond
 	}
 	if o.TopCount <= 0 {
 		o.TopCount = 15
@@ -660,7 +660,7 @@ func (m *Manager) triggerScanMode(poolOnly bool) bool {
 	m.mu.Unlock()
 
 	go func() {
-		m.runScan(context.Background(), poolOnly)
+		m.runScanWithEscalation(context.Background(), poolOnly, poolOnly)
 	}()
 	return true
 }
@@ -847,6 +847,10 @@ func (m *Manager) Snapshot() Snapshot {
 }
 
 func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
+	m.runScanWithEscalation(ctx, poolOnly, false)
+}
+
+func (m *Manager) runScanWithEscalation(ctx context.Context, poolOnly, allowEscalate bool) {
 	samples, poolSet := m.sampleCandidateIPs(poolOnly)
 	stage1 := m.probeBatch(ctx, samples)
 
@@ -862,10 +866,6 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 
 	if len(stage1) == 0 {
 		m.mu.Lock()
-		m.scanning = false
-		m.scanPhase = ""
-		m.testedCount = len(samples)
-		m.lastError = "未探测到可用的 Cloudflare 优选 IP"
 		if poolOnly {
 			testedSet := make(map[string]bool, len(samples))
 			for _, ip := range samples {
@@ -873,6 +873,17 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 			}
 			m.updatePoolLocked(nil, testedSet, now, false)
 		}
+		if allowEscalate && ctx.Err() == nil {
+			m.scanPhase = "edge"
+			m.mu.Unlock()
+			log.Printf("[cfip] pool scan found 0 reachable IPs, escalating to full CIDR scan")
+			m.runScanWithEscalation(ctx, false, false)
+			return
+		}
+		m.scanning = false
+		m.scanPhase = ""
+		m.testedCount = len(samples)
+		m.lastError = "未探测到可用的 Cloudflare 优选 IP"
 		m.mu.Unlock()
 		return
 	}
@@ -1183,6 +1194,16 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 		testedSet[ip] = true
 	}
 
+	if poolOnly && allowEscalate && ctx.Err() == nil && shouldEscalatePoolScan(finalResults) {
+		m.mu.Lock()
+		m.updatePoolLocked(allResults, testedSet, now, proxyDialer != nil)
+		m.scanPhase = "edge"
+		m.mu.Unlock()
+		log.Printf("[cfip] pool scan yielded degraded/insufficient IPs (count=%d), escalating to full CIDR scan", len(finalResults))
+		m.runScanWithEscalation(ctx, false, false)
+		return
+	}
+
 	m.mu.Lock()
 	oldIP := m.currentIP
 	nowWall := time.Now()
@@ -1242,6 +1263,39 @@ func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
 	if newIP != "" {
 		m.emitIPChange(oldIP, newIP, changeReason, cb, cbDetailed)
 	}
+}
+
+func shouldEscalatePoolScan(results []IPResult) bool {
+	if len(results) == 0 {
+		return true
+	}
+	healthyGemini := 0
+	var bestEdge int64 = -1
+	var bestGoogle int64 = -1
+	for _, r := range results {
+		if r.ProxyTested && r.ProxyLossRate >= 1.0 {
+			continue
+		}
+		if bestEdge < 0 || r.LatencyMs < bestEdge {
+			bestEdge = r.LatencyMs
+		}
+		if r.ProxyTested && r.GoogleLatencyMs > 0 && (bestGoogle < 0 || r.GoogleLatencyMs < bestGoogle) {
+			bestGoogle = r.GoogleLatencyMs
+		}
+		if r.GeminiSafe != "restricted" && r.GeminiStatus != "restricted" && r.GeminiStatus != "blocked" && r.LatencyMs <= 450 {
+			healthyGemini++
+		}
+	}
+	if healthyGemini < 2 {
+		return true
+	}
+	if bestEdge > 450 {
+		return true
+	}
+	if bestGoogle > 1100 {
+		return true
+	}
+	return false
 }
 
 func computeScore(r IPResult) float64 {
@@ -1594,7 +1648,11 @@ func (m *Manager) updatePoolLocked(results []IPResult, testedSet map[string]bool
 			}
 			entry.LastTestedAt = nowISO
 			if geminiRestricted {
-				entry.ConsecutiveFails++
+				if r.IP != m.currentIP {
+					delete(m.pool, r.IP)
+				} else {
+					entry.ConsecutiveFails++
+				}
 			} else {
 				entry.SuccessCount++
 				entry.ConsecutiveFails = 0

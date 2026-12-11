@@ -24,8 +24,10 @@ const (
 	switchDwellDuration     = 120 * time.Second
 	qualitySwitchMargin     = 15.0
 	universalFailProbeDelay = 10 * time.Second
-	streamFailWindow        = 20 * time.Second
-	streamFailThreshold     = 2
+	streamFailWindow        = 25 * time.Second
+	streamFailThreshold     = 4
+	maxConcurrentHedges     = 3
+	hedgeSwitchThreshold    = 5
 )
 
 // CFIPFailoverProvider supplies Gemini-preferred Cloudflare edge IPs and accepts per-IP health feedback.
@@ -199,20 +201,20 @@ func (h *nodeHealth) recompute(now time.Time) {
 		h.jitterMs = 0
 	}
 
-	stabilityScore := 85.0 * math.Pow(sr, 3)
+	stabilityScore := 75.0 * math.Pow(sr, 2.3)
 	jitterPenalty := math.Min(12.0, float64(h.jitterMs)/35.0)
 
 	speedScore := 0.0
 	if latWeight > 0 {
-		speedFactor := 1.0 - (avgMs-100.0)/1400.0
+		speedFactor := 1.0 - (avgMs-80.0)/1520.0
 		if speedFactor < 0 {
 			speedFactor = 0
 		} else if speedFactor > 1 {
 			speedFactor = 1
 		}
-		speedScore = 15.0 * speedFactor
+		speedScore = 25.0 * speedFactor
 	} else {
-		speedScore = 7.0
+		speedScore = 12.0
 	}
 
 	failPenalty := 25.0 * float64(h.consecutiveFails)
@@ -699,9 +701,20 @@ func (m *Manager) buildDialCandidatesLocked(now time.Time) []dialCandidate {
 	}
 
 	// Separate healthy other nodes from degraded/cooled-down ones.
+	// During severe active-node congestion (>=900ms), also promote a non-cooled-down backup
+	// node that is at least 2x faster and reasonably stable (>=72%) so requests do not stall
+	// behind multiple slow CF IPs on the same congested route.
+	activeCongested := active.health.avgLatencyMs >= 900
 	var healthyOthers, degradedOthers []*managedNode
 	for _, o := range others {
-		if !o.health.isInCooldown(now) && o.health.score >= 60.0 {
+		inCooldown := o.health.isInCooldown(now)
+		fastPeakRescue := activeCongested &&
+			!inCooldown &&
+			o.health.consecutiveFails == 0 &&
+			o.health.successRate >= 0.72 &&
+			o.health.avgLatencyMs > 0 &&
+			o.health.avgLatencyMs*2 <= active.health.avgLatencyMs
+		if !inCooldown && (o.health.score >= 60.0 || fastPeakRescue) {
 			healthyOthers = append(healthyOthers, o)
 		} else {
 			degradedOthers = append(degradedOthers, o)
@@ -768,11 +781,18 @@ func (m *Manager) evaluateAutoSwitchLocked(reason string, now time.Time) (change
 		(active.health.successRate < 0.85 && best.health.successRate >= 0.95 && best.health.consecutiveFails == 0)
 
 	dwellElapsed := m.lastSwitchAt.IsZero() || now.Sub(m.lastSwitchAt) >= switchDwellDuration
-	activeVerySlow := active.health.avgLatencyMs > 1200 || active.health.jitterMs > 400
+	activeVerySlow := active.health.avgLatencyMs > 950 || active.health.jitterMs > 400
 	activeStable := active.health.consecutiveFails == 0 && active.health.successRate >= 0.95
+	requiredMargin := qualitySwitchMargin
+	if active.health.avgLatencyMs > 1000 &&
+		best.health.avgLatencyMs > 0 &&
+		active.health.avgLatencyMs >= best.health.avgLatencyMs*2 &&
+		best.health.successRate >= 0.80 {
+		requiredMargin = 8.0
+	}
 	upgrade := dwellElapsed &&
 		best.health.consecutiveOK >= 3 &&
-		best.health.score >= active.health.score+qualitySwitchMargin &&
+		best.health.score >= active.health.score+requiredMargin &&
 		(!activeStable || activeVerySlow)
 
 	if !emergency && !upgrade {
@@ -798,6 +818,42 @@ func (m *Manager) nodeHedgeHints(node *managedNode) (avgMs int64, jitterMs int64
 	degraded = node.health.consecutiveFails > 0 || node.health.healthState == "degraded" || node.health.healthState == "cooldown"
 	m.mu.RUnlock()
 	return avgMs, jitterMs, degraded
+}
+
+func (m *Manager) tryAcquireHedgeSlot() bool {
+	if m == nil {
+		return true
+	}
+	if m.activeHedges.Add(1) > maxConcurrentHedges {
+		m.activeHedges.Add(-1)
+		return false
+	}
+	return true
+}
+
+func (m *Manager) releaseHedgeSlot() {
+	if m == nil {
+		return
+	}
+	m.activeHedges.Add(-1)
+}
+
+// shouldHedgeCandidate avoids speculative duplicate requests on the same healthy node
+// (e.g. two CF IPs on the same congested route when TCP dial already succeeded), while
+// still allowing cross-node hedging or hedging when the primary node is degraded.
+func (m *Manager) shouldHedgeCandidate(primary, backup dialCandidate) bool {
+	if m == nil || primary.node == nil || backup.node == nil {
+		return true
+	}
+	if primary.node != backup.node {
+		return true
+	}
+	m.mu.RLock()
+	degraded := primary.node.health.consecutiveFails > 0 ||
+		primary.node.health.healthState == "degraded" ||
+		primary.node.health.healthState == "cooldown"
+	m.mu.RUnlock()
+	return degraded
 }
 
 func formatCandidateLabel(c dialCandidate) string {
@@ -930,6 +986,9 @@ func (m *Manager) recordHedgeWin(priorFailed []dialCandidate, slowPrimary dialCa
 		}
 	}
 
+	var switched bool
+	var oldName, newName string
+
 	m.mu.Lock()
 	if m.networkHealth == "all_proxies_down" || m.networkHealth == "local_offline" {
 		m.networkHealth = "ok"
@@ -942,7 +1001,27 @@ func (m *Manager) recordHedgeWin(priorFailed []dialCandidate, slowPrimary dialCa
 	}
 	winner.node.health.recordSuccess(latencyMs, now)
 	m.failoverCount.Add(1)
+
+	if winner.node != nil && slowPrimary.node != nil && winner.node != slowPrimary.node {
+		if m.lastHedgeWinnerNode == winner.node.name {
+			m.consecutiveHedgeWins++
+		} else {
+			m.lastHedgeWinnerNode = winner.node.name
+			m.consecutiveHedgeWins = 1
+		}
+		if m.consecutiveHedgeWins >= hedgeSwitchThreshold {
+			m.consecutiveHedgeWins = 0
+			switched, oldName, newName = m.evaluateAutoSwitchLocked("hedge_prefer", now)
+		}
+	} else {
+		m.consecutiveHedgeWins = 0
+		m.lastHedgeWinnerNode = ""
+	}
 	m.mu.Unlock()
 
 	log.Printf("[outbound] hedged failover won: %s (slow) -> %s (latency=%dms)", formatCandidateLabel(slowPrimary), formatCandidateLabel(winner), latencyMs)
+	if switched {
+		m.CloseIdleConnections()
+		log.Printf("[outbound] auto-switched active node: %s -> %s (reason=hedge_prefer)", oldName, newName)
+	}
 }

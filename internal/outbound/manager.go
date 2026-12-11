@@ -87,6 +87,9 @@ type Manager struct {
 	lastSwitchReason     string
 	lastUniversalProbeAt time.Time
 	failoverCount        atomic.Int64
+	activeHedges         atomic.Int32
+	consecutiveHedgeWins int
+	lastHedgeWinnerNode  string
 	autoOptsCh           chan struct{}
 	localNetCheck        func(ctx context.Context) bool
 }

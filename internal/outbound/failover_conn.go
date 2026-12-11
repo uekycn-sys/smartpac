@@ -242,7 +242,7 @@ func (c *failoverConn) computeHedgeDelay() time.Duration {
 				delay = degradedDelay
 			}
 		} else if avgMs > 0 {
-			adaptive := time.Duration(avgMs+jitterMs) * time.Millisecond
+			adaptive := time.Duration(float64(avgMs)*1.25+float64(jitterMs)) * time.Millisecond
 			if adaptive > delay {
 				delay = adaptive
 			}
@@ -292,7 +292,8 @@ func (c *failoverConn) exchangeWithFailoverLocked(curConn net.Conn, payload []by
 	var primaryErr error
 	nextBackupIdx := 0
 
-	if len(c.backups) == 0 {
+	allowHedge := len(c.backups) > 0 && (c.mgr == nil || c.mgr.shouldHedgeCandidate(cand, c.backups[0]))
+	if !allowHedge {
 		select {
 		case <-c.dialCtx.Done():
 			_ = conn.Close()
@@ -330,10 +331,29 @@ func (c *failoverConn) exchangeWithFailoverLocked(curConn net.Conn, payload []by
 			_ = conn.Close()
 			failed = append(failed, cand)
 		case <-timer.C:
-			hedged = true
+			if c.mgr == nil || c.mgr.tryAcquireHedgeSlot() {
+				hedged = true
+			} else {
+				select {
+				case <-c.dialCtx.Done():
+					_ = conn.Close()
+					drainOutcome(primaryCh)
+					c.finishFirstWrite(net.ErrClosed)
+					return 0, net.ErrClosed
+				case res := <-primaryCh:
+					if res.err == nil {
+						c.mgr.recordFailoverOutcome(failed, &cand, res.latencyMs)
+						return c.commitSuccessLocked(conn, cand, res.resp[:res.n], currentLen)
+					}
+					primaryErr = res.err
+					_ = conn.Close()
+					failed = append(failed, cand)
+				}
+			}
 		}
 
 		if hedged {
+			defer c.mgr.releaseHedgeSlot()
 			hedgeCand := c.backups[0]
 			nextBackupIdx = 1
 			hedgeCh := make(chan exchangeOutcome, 1)

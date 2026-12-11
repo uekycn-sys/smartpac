@@ -138,7 +138,10 @@ done:
 	} else {
 		medianMs = (latencies[okCount/2-1] + latencies[okCount/2]) / 2
 	}
-	if okCount > 1 {
+	if okCount >= 4 {
+		// Trim the single worst cold-start TCP retransmit outlier during peak congestion.
+		jitterMs = latencies[okCount-2] - latencies[0]
+	} else if okCount > 1 {
 		jitterMs = latencies[okCount-1] - latencies[0]
 	}
 	lossRate = float64(rounds-okCount) / float64(rounds)
