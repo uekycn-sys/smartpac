@@ -460,10 +460,11 @@ func (o *Outbound) wrapTLS(ctx context.Context, rawConn net.Conn, overrideIP str
 		uSessionCache = o.utlsSessionCache
 	}
 	uCfg := &utls.Config{
-		ServerName:         o.cfg.SNI,
-		InsecureSkipVerify: o.cfg.Insecure,
-		NextProtos:         append([]string(nil), o.cfg.ALPN...),
-		ClientSessionCache: uSessionCache,
+		ServerName:                         o.cfg.SNI,
+		InsecureSkipVerify:                 o.cfg.Insecure,
+		NextProtos:                         append([]string(nil), o.cfg.ALPN...),
+		ClientSessionCache:                 uSessionCache,
+		PreferSkipResumptionOnNilExtension: true,
 	}
 
 	var uConn *utls.UConn
