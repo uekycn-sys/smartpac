@@ -209,6 +209,7 @@ func main() {
 
 	// 1. Direct-to-outbound local proxy (SOCKS5 + HTTP + HTTPS CONNECT) on cfg.ProxyListen
 	upstreamProxy := mixed.New(cfg.ProxyListen, mgr.DialContext, cfg.AuthUsername, cfg.AuthPassword, nil)
+	upstreamProxy.SetPacketDialer(mgr.DialPacket)
 	mgr.RegisterConnResetter(upstreamProxy.CloseIdleConnections)
 	errCh := make(chan error, 3)
 	go func() {

@@ -6,10 +6,15 @@ import (
 	"io"
 	"net"
 	"sync"
+
+	"github.com/uekycn-sys/smartpac/internal/outbound"
 )
 
 // DialFunc dials a destination address through either an Outbound or Smart PAC router.
 type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
+// PacketDialFunc opens an upstream UDP PacketConn through an Outbound or Smart PAC router.
+type PacketDialFunc func(ctx context.Context) (outbound.PacketConn, error)
 
 // Inbound represents a local proxy listener (e.g., mixed SOCKS5+HTTP, HTTPS TLS proxy, Smart PAC learner).
 type Inbound interface {

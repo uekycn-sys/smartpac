@@ -18,11 +18,12 @@ import (
 // Server listens on a single TCP port and automatically dispatches SOCKS5 (0x05)
 // and HTTP/HTTPS CONNECT traffic to the appropriate handler.
 type Server struct {
-	addr        string
-	dialFn      inbound.DialFunc
-	socksAuth   *socks5.Auth
-	httpHandler http.Handler
-	httpCloser  func()
+	addr         string
+	dialFn       inbound.DialFunc
+	packetDialFn inbound.PacketDialFunc
+	socksAuth    *socks5.Auth
+	httpHandler  http.Handler
+	httpCloser   func()
 
 	mu       sync.Mutex
 	closed   bool
@@ -63,6 +64,13 @@ func (s *Server) ListenAddr() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.addr
+}
+
+// SetPacketDialer configures the optional UDP PacketDialFunc used for SOCKS5 UDP ASSOCIATE.
+func (s *Server) SetPacketDialer(fn inbound.PacketDialFunc) {
+	s.mu.Lock()
+	s.packetDialFn = fn
+	s.mu.Unlock()
 }
 
 // Start binds the TCP listener and dispatches incoming connections until ctx is cancelled or Close is called.
@@ -146,7 +154,10 @@ func (s *Server) dispatch(ctx context.Context, raw net.Conn) {
 	}
 
 	if b[0] == 0x05 {
-		socks5.HandleConn(ctx, pc, s.dialFn, s.socksAuth)
+		s.mu.Lock()
+		packetDialFn := s.packetDialFn
+		s.mu.Unlock()
+		socks5.HandleConnWithUDP(ctx, pc, s.dialFn, packetDialFn, s.socksAuth)
 		return
 	}
 	if !s.httpLn.enqueue(pc) {

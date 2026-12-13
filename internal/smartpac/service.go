@@ -20,6 +20,7 @@ import (
 	"github.com/uekycn-sys/smartpac/internal/inbound/httpproxy"
 	"github.com/uekycn-sys/smartpac/internal/inbound/mixed"
 	"github.com/uekycn-sys/smartpac/internal/outbound"
+	"github.com/uekycn-sys/smartpac/internal/outbound/direct"
 	"github.com/uekycn-sys/smartpac/internal/outbound/vless"
 	"github.com/uekycn-sys/smartpac/internal/sysproxy"
 )
@@ -161,6 +162,7 @@ func NewService(cfg *config.Config, mgr *outbound.Manager) *Service {
 	}
 	s.proxyHandlr = httpproxy.NewHandler(s.DialRouting, auth)
 	s.mixedSrv = mixed.New(cfg.PACListen, s.DialRouting, cfg.AuthUsername, cfg.AuthPassword, s)
+	s.mixedSrv.SetPacketDialer(s.DialPacketRouting)
 	return s
 }
 
@@ -273,6 +275,195 @@ func (s *Service) DialRouting(ctx context.Context, network, address string) (net
 		}
 	}
 	return nil, upErr
+}
+
+// DialPacketRouting returns a routing PacketConn that sends each UDP datagram either DIRECT
+// or via the upstream outbound Manager.DialPacket according to ClassifyHost / SmartPAC state.
+func (s *Service) DialPacketRouting(ctx context.Context) (outbound.PacketConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &smartPacketConn{
+		svc:    s,
+		ctx:    ctx,
+		done:   make(chan struct{}),
+		recvCh: make(chan smartPacketMsg, 64),
+	}, nil
+}
+
+type smartPacketMsg struct {
+	data []byte
+	addr net.Addr
+}
+
+type smartPacketConn struct {
+	svc    *Service
+	ctx    context.Context
+	done   chan struct{}
+	recvCh chan smartPacketMsg
+
+	mu           sync.Mutex
+	closed       bool
+	directConn   outbound.PacketConn
+	upstreamConn outbound.PacketConn
+	wg           sync.WaitGroup
+}
+
+func (c *smartPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	select {
+	case msg := <-c.recvCh:
+		n := copy(b, msg.data)
+		return n, msg.addr, nil
+	case <-c.done:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (c *smartPacketConn) WriteTo(b []byte, addr string) (int, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	c.mu.Unlock()
+
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	exitType, category := c.svc.handleProxyVisitDetailed(host)
+	if category == "LOCAL" || exitType == "DIRECT" || c.svc.outbounds == nil {
+		pc, derr := c.getOrInitDirect()
+		if derr != nil {
+			return 0, derr
+		}
+		return pc.WriteTo(b, addr)
+	}
+
+	pc, uerr := c.getOrInitUpstream()
+	if uerr != nil {
+		return 0, uerr
+	}
+	return pc.WriteTo(b, addr)
+}
+
+func (c *smartPacketConn) getOrInitDirect() (outbound.PacketConn, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if c.directConn != nil {
+		pc := c.directConn
+		c.mu.Unlock()
+		return pc, nil
+	}
+	c.mu.Unlock()
+
+	pc, err := direct.New("").DialPacket(c.ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = pc.Close()
+		return nil, net.ErrClosed
+	}
+	if c.directConn != nil {
+		existing := c.directConn
+		c.mu.Unlock()
+		_ = pc.Close()
+		return existing, nil
+	}
+	c.directConn = pc
+	c.wg.Add(1)
+	go c.readLoop(pc)
+	c.mu.Unlock()
+	return pc, nil
+}
+
+func (c *smartPacketConn) getOrInitUpstream() (outbound.PacketConn, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if c.upstreamConn != nil {
+		pc := c.upstreamConn
+		c.mu.Unlock()
+		return pc, nil
+	}
+	c.mu.Unlock()
+
+	pc, err := c.svc.outbounds.DialPacket(c.ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = pc.Close()
+		return nil, net.ErrClosed
+	}
+	if c.upstreamConn != nil {
+		existing := c.upstreamConn
+		c.mu.Unlock()
+		_ = pc.Close()
+		return existing, nil
+	}
+	c.upstreamConn = pc
+	c.wg.Add(1)
+	go c.readLoop(pc)
+	c.mu.Unlock()
+	return pc, nil
+}
+
+func (c *smartPacketConn) readLoop(pc outbound.PacketConn) {
+	defer c.wg.Done()
+	buf := make([]byte, 65535)
+	for {
+		n, src, err := pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		cp := make([]byte, n)
+		copy(cp, buf[:n])
+		select {
+		case c.recvCh <- smartPacketMsg{data: cp, addr: src}:
+		case <-c.done:
+			return
+		}
+	}
+}
+
+func (c *smartPacketConn) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	close(c.done)
+	dc := c.directConn
+	uc := c.upstreamConn
+	c.mu.Unlock()
+
+	var firstErr error
+	if dc != nil {
+		if err := dc.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if uc != nil {
+		if err := uc.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	c.wg.Wait()
+	return firstErr
 }
 
 // Start initializes the PAC file, starts periodic rechecks, and runs the PAC HTTP+Proxy listener.
