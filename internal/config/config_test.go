@@ -25,7 +25,7 @@ func TestLoadOrDefaultAndSave(t *testing.T) {
 	if !cfg.AutoSelectEnabled() {
 		t.Fatalf("expected AutoSelectEnabled default to be true")
 	}
-	if cfg.AutoSelect == nil || cfg.AutoSelect.ProbeIntervalSeconds != 30 || cfg.AutoSelect.ProbeTimeoutMs != 4000 || cfg.AutoSelect.FailoverTimeoutMs != 3500 || cfg.AutoSelect.ProbeTarget != "www.gstatic.com:80" {
+	if cfg.AutoSelect == nil || cfg.AutoSelect.ProbeIntervalSeconds != 30 || cfg.AutoSelect.ProbeTimeoutMs != 4000 || cfg.AutoSelect.FailoverTimeoutMs != 3500 || cfg.AutoSelect.ProbeTarget != "https://www.gstatic.com/generate_204" {
 		t.Fatalf("unexpected AutoSelect defaults: %+v", cfg.AutoSelect)
 	}
 

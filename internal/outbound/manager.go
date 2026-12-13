@@ -1,7 +1,6 @@
 package outbound
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -466,14 +465,27 @@ func (m *Manager) DialContext(ctx context.Context, network, address string) (net
 	m.mu.RUnlock()
 
 	if !autoEnabled || len(candidates) <= 1 {
-		ob := m.Active()
-		if ob == nil {
+		m.mu.RLock()
+		var activeNode *managedNode
+		for _, n := range m.nodes {
+			if n.name == m.activeName {
+				activeNode = n
+				break
+			}
+		}
+		if activeNode == nil && len(m.nodes) > 0 {
+			activeNode = m.nodes[0]
+		}
+		m.mu.RUnlock()
+		if activeNode == nil || activeNode.outbound == nil {
 			return nil, fmt.Errorf("no outbound proxy node configured")
 		}
-		conn, err := ob.DialContext(ctx, network, address)
+		start := time.Now()
+		conn, err := activeNode.outbound.DialContext(ctx, network, address)
 		if err != nil {
 			return nil, err
 		}
+		m.recordPassiveSuccess(activeNode, time.Since(start).Milliseconds())
 		return m.trackConn(conn), nil
 	}
 
@@ -483,6 +495,7 @@ func (m *Manager) DialContext(ctx context.Context, network, address string) (net
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		attemptStart := time.Now()
 		attemptCtx, cancel := context.WithTimeout(ctx, opts.FailoverTimeout)
 		conn, err := m.dialCandidateDirect(attemptCtx, cand, network, address)
 		cancel()
@@ -494,7 +507,7 @@ func (m *Manager) DialContext(ctx context.Context, network, address string) (net
 
 		remaining := candidates[i+1:]
 		if len(remaining) == 0 {
-			m.recordFailoverOutcome(failed, &cand, 0)
+			m.recordFailoverOutcome(failed, &cand, time.Since(attemptStart).Milliseconds())
 			return m.trackConn(conn), nil
 		}
 
@@ -837,7 +850,7 @@ func exitGeminiSafety(countryCode string) string {
 	}
 }
 
-// TestLatency dials a target address (e.g. "www.gstatic.com:80") via the named node.
+// TestLatency dials a target URL or host:port (defaults to https://www.gstatic.com/generate_204) via the named node.
 func (m *Manager) TestLatency(ctx context.Context, name, targetAddr string) (int64, error) {
 	m.mu.RLock()
 	var targetNode *managedNode
@@ -852,56 +865,13 @@ func (m *Manager) TestLatency(ctx context.Context, name, targetAddr string) (int
 		return 0, fmt.Errorf("outbound node %q not found", name)
 	}
 
-	if targetAddr == "" {
-		targetAddr = "www.gstatic.com:80"
-	}
-	targetHost, _, err := net.SplitHostPort(targetAddr)
-	if err != nil {
-		targetHost = targetAddr
-	}
-	reqLine := fmt.Sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", targetHost)
-	if strings.EqualFold(targetHost, "www.gstatic.com") {
-		reqLine = fmt.Sprintf("GET /generate_204 HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", targetHost)
-	}
-
-	start := time.Now()
-	conn, err := targetNode.outbound.DialContext(ctx, "tcp", targetAddr)
+	ms, err := probeSingleOutbound(ctx, targetNode.outbound, targetAddr)
 	if err != nil {
 		m.mu.Lock()
 		targetNode.lastError = err.Error()
 		targetNode.health.recordFailure(time.Now())
 		m.mu.Unlock()
 		return 0, err
-	}
-	// Send minimal HTTP request to verify end-to-end tunnel stream actually flows.
-	deadline := time.Now().Add(5 * time.Second)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-	_ = conn.SetDeadline(deadline)
-	_, writeErr := conn.Write([]byte(reqLine))
-	if writeErr == nil {
-		buf := make([]byte, 32)
-		n, readErr := conn.Read(buf)
-		if readErr != nil && n == 0 {
-			writeErr = readErr
-		} else if n > 0 && !bytes.HasPrefix(bytes.ToUpper(buf[:n]), []byte("HTTP/")) {
-			writeErr = fmt.Errorf("unexpected response: %q", string(buf[:n]))
-		}
-	}
-	_ = conn.Close()
-
-	if writeErr != nil {
-		m.mu.Lock()
-		targetNode.lastError = writeErr.Error()
-		targetNode.health.recordFailure(time.Now())
-		m.mu.Unlock()
-		return 0, writeErr
-	}
-
-	ms := time.Since(start).Milliseconds()
-	if ms < 1 {
-		ms = 1
 	}
 	m.mu.Lock()
 	targetNode.lastLatencyMs = &ms

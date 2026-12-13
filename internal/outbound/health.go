@@ -3,10 +3,12 @@ package outbound
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log"
 	"math"
 	"net"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -14,21 +16,27 @@ import (
 )
 
 const (
-	defaultProbeInterval    = 30 * time.Second
-	defaultProbeTimeout     = 4 * time.Second
-	defaultFailoverTimeout  = 3500 * time.Millisecond
-	defaultProbeTarget      = "www.gstatic.com:80"
-	maxHealthSamples        = 20
-	sampleHalfLifeSeconds   = 180.0
-	maxFailoverAttempts     = 4
-	switchDwellDuration     = 120 * time.Second
-	qualitySwitchMargin     = 15.0
-	universalFailProbeDelay = 10 * time.Second
-	streamFailWindow        = 20 * time.Second
-	streamFailThreshold     = 2
-	maxConcurrentHedges     = 3
-	hedgeSwitchThreshold    = 5
+	defaultProbeInterval     = 30 * time.Second
+	defaultProbeTimeout      = 4 * time.Second
+	defaultFailoverTimeout   = 3500 * time.Millisecond
+	defaultProbeTarget       = "https://www.gstatic.com/generate_204"
+	maxHealthSamples         = 20
+	sampleHalfLifeSeconds    = 180.0
+	passiveSampleMinInterval = 2500 * time.Millisecond
+	passiveSampleWeight      = 0.5
+	maxFailoverAttempts      = 4
+	switchDwellDuration      = 120 * time.Second
+	qualitySwitchMargin      = 15.0
+	universalFailProbeDelay  = 10 * time.Second
+	streamFailWindow         = 20 * time.Second
+	streamFailThreshold      = 2
+	maxConcurrentHedges      = 3
+	hedgeSwitchThreshold     = 5
 )
+
+// probeTLSConfigFn allows unit tests to inject a custom TLS config (e.g. httptest self-signed cert pool)
+// while production probes use standard system certificate verification.
+var probeTLSConfigFn func(serverName string) *tls.Config
 
 // CFIPFailoverProvider supplies Gemini-preferred Cloudflare edge IPs and accepts per-IP health feedback.
 type CFIPFailoverProvider interface {
@@ -81,21 +89,23 @@ type AutoSelectStatus struct {
 type healthSample struct {
 	ok        bool
 	latencyMs int64
+	weight    float64
 	at        time.Time
 }
 
 type nodeHealth struct {
-	samples           []healthSample
-	recentStreamFails []time.Time
-	score             float64
-	successRate      float64
-	hasSamples       bool
-	avgLatencyMs     int64
-	jitterMs         int64
-	consecutiveOK    int
-	consecutiveFails int
-	cooldownUntil    time.Time
-	healthState      string
+	samples             []healthSample
+	recentStreamFails   []time.Time
+	lastPassiveSampleAt time.Time
+	score               float64
+	successRate         float64
+	hasSamples          bool
+	avgLatencyMs        int64
+	jitterMs            int64
+	consecutiveOK       int
+	consecutiveFails    int
+	cooldownUntil       time.Time
+	healthState         string
 }
 
 func newNodeHealth() nodeHealth {
@@ -113,8 +123,26 @@ func (h *nodeHealth) recordSuccess(latencyMs int64, now time.Time) {
 	h.consecutiveOK++
 	h.consecutiveFails = 0
 	h.cooldownUntil = time.Time{}
-	h.appendSample(healthSample{ok: true, latencyMs: latencyMs, at: now})
+	h.appendSample(healthSample{ok: true, latencyMs: latencyMs, weight: 1.0, at: now})
 	h.recompute(now)
+}
+
+// recordPassiveSuccess records a throttled, lower-weight success sample from real traffic
+// so bursts of concurrent browser connections do not flush the 20-sample health window.
+func (h *nodeHealth) recordPassiveSuccess(latencyMs int64, now time.Time) bool {
+	if !h.lastPassiveSampleAt.IsZero() && now.Sub(h.lastPassiveSampleAt) < passiveSampleMinInterval {
+		return false
+	}
+	if latencyMs < 1 {
+		latencyMs = 1
+	}
+	h.lastPassiveSampleAt = now
+	h.consecutiveOK++
+	h.consecutiveFails = 0
+	h.cooldownUntil = time.Time{}
+	h.appendSample(healthSample{ok: true, latencyMs: latencyMs, weight: passiveSampleWeight, at: now})
+	h.recompute(now)
+	return true
 }
 
 func (h *nodeHealth) recordFailure(now time.Time) {
@@ -128,7 +156,7 @@ func (h *nodeHealth) recordFailure(now time.Time) {
 		cooldown := 30 * time.Second * time.Duration(1<<shift) // 30s -> 60s -> 120s
 		h.cooldownUntil = now.Add(cooldown)
 	}
-	h.appendSample(healthSample{ok: false, at: now})
+	h.appendSample(healthSample{ok: false, weight: 1.0, at: now})
 	h.recompute(now)
 }
 
@@ -172,6 +200,11 @@ func (h *nodeHealth) recompute(now time.Time) {
 		if w < 0.05 {
 			w = 0.05
 		}
+		sw := s.weight
+		if sw <= 0 {
+			sw = 1.0
+		}
+		w *= sw
 		totalWeight += w
 		if s.ok {
 			okWeight += w
@@ -555,21 +588,80 @@ func (m *Manager) checkLocalNetwork(ctx context.Context) bool {
 	return false
 }
 
-func probeSingleOutbound(ctx context.Context, ob Outbound, targetAddr string) (int64, error) {
-	if targetAddr == "" {
-		targetAddr = defaultProbeTarget
+type parsedProbeTarget struct {
+	dialAddr   string
+	hostHeader string
+	serverName string
+	method     string
+	requestURI string
+	useTLS     bool
+}
+
+func parseProbeTarget(raw string) parsedProbeTarget {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		trimmed = defaultProbeTarget
 	}
-	targetHost, _, err := net.SplitHostPort(targetAddr)
-	if err != nil {
-		targetHost = targetAddr
-	}
-	reqLine := fmt.Sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", targetHost)
-	if strings.EqualFold(targetHost, "www.gstatic.com") {
-		reqLine = fmt.Sprintf("GET /generate_204 HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", targetHost)
+	if strings.Contains(trimmed, "://") {
+		if u, err := url.Parse(trimmed); err == nil && u.Hostname() != "" {
+			useTLS := strings.EqualFold(u.Scheme, "https")
+			host := u.Hostname()
+			port := u.Port()
+			if port == "" {
+				if useTLS {
+					port = "443"
+				} else {
+					port = "80"
+				}
+			}
+			hostHeader := u.Host
+			if hostHeader == "" {
+				hostHeader = host
+			}
+			reqURI := u.RequestURI()
+			if reqURI == "" {
+				reqURI = "/"
+			}
+			return parsedProbeTarget{
+				dialAddr:   net.JoinHostPort(host, port),
+				hostHeader: hostHeader,
+				serverName: host,
+				method:     "GET",
+				requestURI: reqURI,
+				useTLS:     useTLS,
+			}
+		}
 	}
 
+	targetHost, port, err := net.SplitHostPort(trimmed)
+	dialAddr := trimmed
+	if err != nil {
+		targetHost = trimmed
+		port = "80"
+		dialAddr = net.JoinHostPort(targetHost, port)
+	}
+	method := "HEAD"
+	reqURI := "/"
+	if strings.EqualFold(targetHost, "www.gstatic.com") {
+		method = "GET"
+		reqURI = "/generate_204"
+	}
+	return parsedProbeTarget{
+		dialAddr:   dialAddr,
+		hostHeader: targetHost,
+		serverName: targetHost,
+		method:     method,
+		requestURI: reqURI,
+		useTLS:     false,
+	}
+}
+
+func probeSingleOutbound(ctx context.Context, ob Outbound, targetAddr string) (int64, error) {
+	pt := parseProbeTarget(targetAddr)
+	reqLine := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", pt.method, pt.requestURI, pt.hostHeader)
+
 	start := time.Now()
-	conn, err := ob.DialContext(ctx, "tcp", targetAddr)
+	conn, err := ob.DialContext(ctx, "tcp", pt.dialAddr)
 	if err != nil {
 		return 0, err
 	}
@@ -578,6 +670,26 @@ func probeSingleOutbound(ctx context.Context, ob Outbound, targetAddr string) (i
 		deadline = ctxDeadline
 	}
 	_ = conn.SetDeadline(deadline)
+
+	if pt.useTLS {
+		var tlsCfg *tls.Config
+		if probeTLSConfigFn != nil {
+			tlsCfg = probeTLSConfigFn(pt.serverName)
+		} else {
+			tlsCfg = &tls.Config{
+				ServerName: pt.serverName,
+				NextProtos: []string{"http/1.1"},
+			}
+		}
+		tlsConn := tls.Client(conn, tlsCfg)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return 0, err
+		}
+		conn = tlsConn
+		_ = conn.SetDeadline(deadline)
+	}
+
 	_, writeErr := conn.Write([]byte(reqLine))
 	if writeErr == nil {
 		buf := make([]byte, 32)
@@ -913,6 +1025,20 @@ func (m *Manager) recordStreamFailure(cand dialCandidate, err error) {
 	m.triggerRateLimitedProbe()
 }
 
+// recordPassiveSuccess feeds a throttled real-traffic latency sample into nodeHealth.
+func (m *Manager) recordPassiveSuccess(node *managedNode, latencyMs int64) {
+	if m == nil || node == nil {
+		return
+	}
+	now := time.Now()
+	m.mu.Lock()
+	if m.networkHealth == "all_proxies_down" || m.networkHealth == "local_offline" {
+		m.networkHealth = "ok"
+	}
+	node.health.recordPassiveSuccess(latencyMs, now)
+	m.mu.Unlock()
+}
+
 // recordFailoverOutcome attributes dial/first-exchange results without falsely penalizing nodes on universal failures.
 func (m *Manager) recordFailoverOutcome(failed []dialCandidate, succeeded *dialCandidate, latencyMs int64) {
 	now := time.Now()
@@ -943,17 +1069,20 @@ func (m *Manager) recordFailoverOutcome(failed []dialCandidate, succeeded *dialC
 	if m.networkHealth == "all_proxies_down" || m.networkHealth == "local_offline" {
 		m.networkHealth = "ok"
 	}
-	// Penalize only failed nodes that are distinct from the succeeding node
-	// (same-node CF IP rotation should not mark the CF node itself as down).
-	for _, f := range failed {
-		if f.node == succeeded.node {
-			continue
+	if len(failed) == 0 {
+		// Normal business request succeeded on primary without failover:
+		// record throttled passive telemetry so bursts do not flood the sliding window.
+		succeeded.node.health.recordPassiveSuccess(latencyMs, now)
+	} else {
+		// Penalize only failed nodes that are distinct from the succeeding node
+		// (same-node CF IP rotation should not mark the CF node itself as down).
+		for _, f := range failed {
+			if f.node == succeeded.node {
+				continue
+			}
+			f.node.health.recordFailure(now)
 		}
-		f.node.health.recordFailure(now)
-	}
-	succeeded.node.health.recordSuccess(latencyMs, now)
-
-	if len(failed) > 0 {
+		succeeded.node.health.recordSuccess(latencyMs, now)
 		m.failoverCount.Add(1)
 		switched, oldName, newName = m.evaluateAutoSwitchLocked("failover", now)
 	}

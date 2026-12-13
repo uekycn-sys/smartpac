@@ -337,7 +337,7 @@ func (c *Config) normalizeDefaults() {
 		c.AutoSelect.FailoverTimeoutMs = 3500
 	}
 	if strings.TrimSpace(c.AutoSelect.ProbeTarget) == "" {
-		c.AutoSelect.ProbeTarget = "www.gstatic.com:80"
+		c.AutoSelect.ProbeTarget = "https://www.gstatic.com/generate_204"
 	}
 }
 
