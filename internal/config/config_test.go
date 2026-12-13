@@ -23,6 +23,9 @@ func TestLoadOrDefaultAndSave(t *testing.T) {
 	if cfg.CFOptimize == nil || cfg.CFOptimize.SampleCount != 208 || cfg.CFOptimize.TopCount != 15 {
 		t.Fatalf("unexpected CF defaults: %+v", cfg.CFOptimize)
 	}
+	if !cfg.CFIPv6Enabled() {
+		t.Fatalf("expected CFIPv6Enabled default to be true")
+	}
 	if !cfg.AutoSelectEnabled() {
 		t.Fatalf("expected AutoSelectEnabled default to be true")
 	}
@@ -31,6 +34,7 @@ func TestLoadOrDefaultAndSave(t *testing.T) {
 	}
 
 	disabled := false
+	cfg.CFOptimize.IPv6Enabled = &disabled
 	cfg.AutoSelect.Enabled = &disabled
 	cfg.AutoSelect.ProbeIntervalSeconds = 45
 	cfg.AutoSelect.FailoverTimeoutMs = 2500
@@ -49,6 +53,9 @@ func TestLoadOrDefaultAndSave(t *testing.T) {
 	}
 	if reloaded.ActiveNode != "TestNode" || len(reloaded.Nodes) != 1 || reloaded.Nodes[0] != "direct://local#TestNode" {
 		t.Fatalf("reloaded mismatch: %+v", reloaded)
+	}
+	if reloaded.CFIPv6Enabled() {
+		t.Fatalf("expected reloaded CFIPv6Enabled=false")
 	}
 	if reloaded.AutoSelectEnabled() {
 		t.Fatalf("expected reloaded AutoSelectEnabled=false")

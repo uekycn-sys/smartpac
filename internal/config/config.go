@@ -13,6 +13,7 @@ import (
 // CFOptimizeConfig controls automatic Cloudflare edge IP optimization ("优选 IP").
 type CFOptimizeConfig struct {
 	Enabled                *bool    `json:"enabled,omitempty"`
+	IPv6Enabled            *bool    `json:"ipv6Enabled,omitempty"`
 	SampleCount            int      `json:"sampleCount,omitempty"`
 	Concurrency            int      `json:"concurrency,omitempty"`
 	TimeoutMs              int      `json:"timeoutMs,omitempty"`
@@ -66,6 +67,14 @@ func (c *Config) CFOptimizeEnabled() bool {
 		return true
 	}
 	return *c.CFOptimize.Enabled
+}
+
+// CFIPv6Enabled reports whether Cloudflare dual-stack IPv6 optimal IP probing is enabled (defaults to true).
+func (c *Config) CFIPv6Enabled() bool {
+	if c == nil || c.CFOptimize == nil || c.CFOptimize.IPv6Enabled == nil {
+		return true
+	}
+	return *c.CFOptimize.IPv6Enabled
 }
 
 // AutoSelectEnabled reports whether automatic proxy selection and failover is enabled (defaults to true).

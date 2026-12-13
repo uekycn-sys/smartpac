@@ -13,6 +13,7 @@
   "activeNode": "BPB-Example",
   "cfOptimize": {
     "enabled": true,
+    "ipv6Enabled": true,
     "sampleCount": 208,
     "concurrency": 48,
     "timeoutMs": 1800,
