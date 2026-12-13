@@ -58,14 +58,56 @@ var DefaultScanCIDRs = []string{
 	"131.0.72.0/22",
 }
 
+// DefaultCIDRsV6 lists Cloudflare's official IPv6 CIDR ranges (https://www.cloudflare.com/ips-v6).
+var DefaultCIDRsV6 = []string{
+	"2400:cb00::/32",
+	"2606:4700::/32",
+	"2803:f800::/32",
+	"2405:b500::/32",
+	"2405:8100::/32",
+	"2a06:98c0::/29",
+	"2c0f:f248::/32",
+}
+
+// DefaultScanCIDRsV6 excludes the legacy infrastructure range (2400:cb00::/32)
+// when sampling IPv6 proxy edge IPs.
+var DefaultScanCIDRsV6 = []string{
+	"2606:4700::/32",
+	"2803:f800::/32",
+	"2405:b500::/32",
+	"2405:8100::/32",
+	"2a06:98c0::/29",
+	"2c0f:f248::/32",
+}
+
+const (
+	defaultGeminiCacheTTL              = 3 * time.Hour
+	defaultGeminiEarlyStopCount        = 5
+	defaultGeminiEarlyStopMaxLatencyMs = 1200
+	defaultGeminiMaxLiveProbes         = 12
+	defaultGeminiMaxLiveProbesForce    = 20
+	defaultIPv6ProbeCacheTTL           = 5 * time.Minute
+	defaultIPv6ProbeTimeout            = 1200 * time.Millisecond
+)
+
 var (
-	defaultParsedCIDRs     []*net.IPNet
-	defaultParsedScanCIDRs []*net.IPNet
+	defaultParsedCIDRs       []*net.IPNet
+	defaultParsedScanCIDRs   []*net.IPNet
+	defaultParsedCIDRsV6     []*net.IPNet
+	defaultParsedScanCIDRsV6 []*net.IPNet
+	defaultParsedAllCIDRs    []*net.IPNet
+	cfDNSv6Prefix            *net.IPNet
 )
 
 func init() {
 	defaultParsedCIDRs = parseCIDRList(DefaultCIDRs)
 	defaultParsedScanCIDRs = parseCIDRList(DefaultScanCIDRs)
+	defaultParsedCIDRsV6 = parseCIDRList(DefaultCIDRsV6)
+	defaultParsedScanCIDRsV6 = parseCIDRList(DefaultScanCIDRsV6)
+	defaultParsedAllCIDRs = make([]*net.IPNet, 0, len(defaultParsedCIDRs)+len(defaultParsedCIDRsV6))
+	defaultParsedAllCIDRs = append(defaultParsedAllCIDRs, defaultParsedCIDRs...)
+	defaultParsedAllCIDRs = append(defaultParsedAllCIDRs, defaultParsedCIDRsV6...)
+	_, cfDNSv6Prefix, _ = net.ParseCIDR("2606:4700:4700::/48")
 }
 
 func parseCIDRList(cidrs []string) []*net.IPNet {
@@ -85,6 +127,7 @@ func parseCIDRList(cidrs []string) []*net.IPNet {
 // Options configures Cloudflare optimal IP discovery and failover.
 type Options struct {
 	Enabled          bool
+	IPv6Enabled      bool
 	SampleCount      int
 	Concurrency      int
 	Timeout          time.Duration
@@ -135,6 +178,7 @@ func (o Options) withDefaults() Options {
 // IPResult stores benchmark results for a single Cloudflare edge IP.
 type IPResult struct {
 	IP              string  `json:"ip"`
+	IPVersion       int     `json:"ipVersion,omitempty"`
 	CIDR            string  `json:"cidr,omitempty"`
 	LatencyMs       int64   `json:"latencyMs"`
 	Colo            string  `json:"colo,omitempty"`
@@ -149,6 +193,8 @@ type IPResult struct {
 	GeminiStatus    string  `json:"geminiStatus,omitempty"`
 	GeminiRegion    string  `json:"geminiRegion,omitempty"`
 	GeminiChecked   bool    `json:"geminiChecked,omitempty"`
+	GeminiCheckedAt string  `json:"geminiCheckedAt,omitempty"`
+	GeminiCached    bool    `json:"geminiCached,omitempty"`
 	Score           float64 `json:"score,omitempty"`
 	FromPool        bool    `json:"fromPool,omitempty"`
 	TestedAt        string  `json:"testedAt"`
@@ -157,6 +203,7 @@ type IPResult struct {
 // PoolEntry stores long-lived historical performance for an elite cached Cloudflare IP.
 type PoolEntry struct {
 	IP               string  `json:"ip"`
+	IPVersion        int     `json:"ipVersion,omitempty"`
 	CIDR             string  `json:"cidr,omitempty"`
 	Colo             string  `json:"colo,omitempty"`
 	CountryCode      string  `json:"countryCode,omitempty"`
@@ -170,6 +217,7 @@ type PoolEntry struct {
 	GeminiRegion     string  `json:"geminiRegion,omitempty"`
 	GeminiSafe       string  `json:"geminiSafe,omitempty"`
 	GeminiChecked    bool    `json:"geminiChecked,omitempty"`
+	GeminiCheckedAt  string  `json:"geminiCheckedAt,omitempty"`
 	ProxyTested      bool    `json:"proxyTested,omitempty"`
 	SuccessCount     int     `json:"successCount"`
 	ConsecutiveFails int     `json:"consecutiveFails"`
@@ -180,6 +228,8 @@ type PoolEntry struct {
 // Snapshot exposes current Cloudflare optimal IP state for the dashboard API.
 type Snapshot struct {
 	Enabled                bool       `json:"enabled"`
+	IPv6Enabled            bool       `json:"ipv6Enabled"`
+	IPv6Available          bool       `json:"ipv6Available"`
 	Scanning               bool       `json:"scanning"`
 	ScanPhase              string     `json:"scanPhase,omitempty"`
 	TestHost               string     `json:"testHost,omitempty"`
@@ -213,14 +263,36 @@ type persistedState struct {
 	Pool           []PoolEntry `json:"pool,omitempty"`
 }
 
-// IsCloudflareIP reports whether ip belongs to Cloudflare's official IPv4 CIDR ranges.
-func IsCloudflareIP(ip net.IP) bool {
-	return isIPInNets(ip, defaultParsedCIDRs)
+func ipVersionOf(ip net.IP) int {
+	if ip == nil {
+		return 0
+	}
+	if ip.To4() != nil {
+		return 4
+	}
+	if ip.To16() != nil {
+		return 6
+	}
+	return 0
 }
 
-// IsCloudflareIPString reports whether s parses as an IP inside Cloudflare's official IPv4 CIDR ranges.
+func ipVersionString(ipStr string) int {
+	clean := strings.Trim(strings.TrimSpace(ipStr), "[]")
+	if clean == "" {
+		return 0
+	}
+	return ipVersionOf(net.ParseIP(clean))
+}
+
+// IsCloudflareIP reports whether ip belongs to Cloudflare's official IPv4 or IPv6 CIDR ranges.
+func IsCloudflareIP(ip net.IP) bool {
+	return isIPInNets(ip, defaultParsedAllCIDRs)
+}
+
+// IsCloudflareIPString reports whether s parses as an IP inside Cloudflare's official IPv4 or IPv6 CIDR ranges.
 func IsCloudflareIPString(s string) bool {
-	ip := net.ParseIP(strings.TrimSpace(s))
+	clean := strings.Trim(strings.TrimSpace(s), "[]")
+	ip := net.ParseIP(clean)
 	if ip == nil {
 		return false
 	}
@@ -228,21 +300,33 @@ func IsCloudflareIPString(s string) bool {
 }
 
 func isIPInNets(ip net.IP, nets []*net.IPNet) bool {
-	ip4 := ip.To4()
-	if ip4 == nil {
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		for _, n := range nets {
+			if n.IP.To4() != nil && n.Contains(ip4) {
+				return true
+			}
+		}
+		return false
+	}
+	ip16 := ip.To16()
+	if ip16 == nil {
 		return false
 	}
 	for _, n := range nets {
-		if n.Contains(ip4) {
+		if n.IP.To4() == nil && n.Contains(ip16) {
 			return true
 		}
 	}
 	return false
 }
 
-// IsCloudflareHost resolves host (if not already an IP literal) and reports whether it belongs to Cloudflare.
+// IsCloudflareHost resolves host (if not already an IP literal) across IPv4 and IPv6
+// and reports whether it belongs to Cloudflare.
 func IsCloudflareHost(ctx context.Context, host string) (bool, error) {
-	return isHostInNets(ctx, host, defaultParsedCIDRs)
+	return isHostInNets(ctx, host, defaultParsedAllCIDRs)
 }
 
 func isHostInNets(ctx context.Context, host string, nets []*net.IPNet) (bool, error) {
@@ -254,89 +338,132 @@ func isHostInNets(ctx context.Context, host string, nets []*net.IPNet) (bool, er
 	if ip := net.ParseIP(clean); ip != nil {
 		return isIPInNets(ip, nets), nil
 	}
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", clean)
-	if err != nil {
-		return false, err
+	type lookupRes struct {
+		ips []net.IP
+		err error
 	}
-	for _, ip := range ips {
-		if isIPInNets(ip, nets) {
-			return true, nil
+	ch := make(chan lookupRes, 2)
+	for _, network := range []string{"ip4", "ip6"} {
+		go func(netw string) {
+			ips, err := net.DefaultResolver.LookupIP(ctx, netw, clean)
+			ch <- lookupRes{ips: ips, err: err}
+		}(network)
+	}
+	var firstErr error
+	anyOK := false
+	for i := 0; i < 2; i++ {
+		res := <-ch
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = res.err
+			}
+			continue
 		}
+		anyOK = true
+		for _, ip := range res.ips {
+			if isIPInNets(ip, nets) {
+				return true, nil
+			}
+		}
+	}
+	if !anyOK && firstErr != nil {
+		return false, firstErr
 	}
 	return false, nil
 }
 
 // Manager discovers, benchmarks, persists, and rotates Cloudflare optimal edge IPs.
 type Manager struct {
-	mu             sync.RWMutex
-	opts           Options
-	cidrs          []*net.IPNet
-	scanCIDRs      []*net.IPNet
-	scanning       bool
-	scanPhase      string
-	currentIP      string
-	manualOverride bool
-	lastUpdated    *string
-	lastError      string
-	testedCount    int
-	candidates     []IPResult
+	mu                 sync.RWMutex
+	opts               Options
+	cidrs              []*net.IPNet
+	scanCIDRs          []*net.IPNet
+	scanCIDRsV6        []*net.IPNet
+	ipv6Available      bool
+	ipv6CheckedAt      time.Time
+	scanning           bool
+	scanPhase          string
+	currentIP          string
+	manualOverride     bool
+	lastUpdated        *string
+	lastError          string
+	testedCount        int
+	candidates         []IPResult
 	pool               map[string]*PoolEntry
 	failCounts         map[string]int
 	failedUntil        map[string]time.Time
 	onIPChange         func(oldIP, newIP string)
 	onIPChangeDetailed func(oldIP, newIP, reason string)
 	proxyDialer        func(ctx context.Context, cfIP, network, address string) (net.Conn, error)
-	optsChangedCh  chan struct{}
+	optsChangedCh      chan struct{}
 
-	// test hooks (zero values in production)
-	probePort          string
-	insecureSkipVerify bool
-	lookupHostFn       func(ctx context.Context, host string) (bool, error)
-	googleTestURL      string
-	geminiTestURL      string
-	googleRoundDelay   time.Duration
+	// test hooks and tuning knobs (zero values use production defaults)
+	probePort            string
+	insecureSkipVerify   bool
+	lookupHostFn         func(ctx context.Context, host string) (bool, error)
+	ipv6ProbeFn          func(ctx context.Context) bool
+	geminiCheckFn        func(ctx context.Context, dialFn func(ctx context.Context, network, address string) (net.Conn, error), targetURL string, insecureSkipVerify bool) GeminiCheckResult
+	googleTestURL        string
+	geminiTestURL        string
+	googleRoundDelay     time.Duration
+	geminiCacheTTL       time.Duration
+	geminiEarlyStopCount int
+	geminiMaxLiveProbes  int
 }
 
 // NewManager creates a Manager and loads any persisted optimal IP cache from disk.
 func NewManager(opts Options) *Manager {
 	opts = opts.withDefaults()
-	cidrs, scanCIDRs := buildCIDRSets(opts.CustomCIDRs)
+	cidrs, scanCIDRs, scanCIDRsV6 := buildCIDRSets(opts.CustomCIDRs)
 
 	m := &Manager{
-		opts:             opts,
-		cidrs:            cidrs,
-		scanCIDRs:        scanCIDRs,
-		pool:             make(map[string]*PoolEntry),
-		failCounts:       make(map[string]int),
-		failedUntil:      make(map[string]time.Time),
-		optsChangedCh:    make(chan struct{}, 1),
-		probePort:        "443",
-		googleTestURL:    defaultGoogleProbeURL,
-		geminiTestURL:    defaultGeminiCheckURL,
-		googleRoundDelay: 200 * time.Millisecond,
+		opts:                 opts,
+		cidrs:                cidrs,
+		scanCIDRs:            scanCIDRs,
+		scanCIDRsV6:          scanCIDRsV6,
+		pool:                 make(map[string]*PoolEntry),
+		failCounts:           make(map[string]int),
+		failedUntil:          make(map[string]time.Time),
+		optsChangedCh:        make(chan struct{}, 1),
+		probePort:            "443",
+		googleTestURL:        defaultGoogleProbeURL,
+		geminiTestURL:        defaultGeminiCheckURL,
+		googleRoundDelay:     200 * time.Millisecond,
+		geminiCacheTTL:       defaultGeminiCacheTTL,
+		geminiEarlyStopCount: defaultGeminiEarlyStopCount,
+		geminiMaxLiveProbes:  defaultGeminiMaxLiveProbes,
 	}
 	m.loadCache()
 	return m
 }
 
-func buildCIDRSets(customCIDRs []string) (allCIDRs []*net.IPNet, scanCIDRs []*net.IPNet) {
-	allCIDRs = append([]*net.IPNet(nil), defaultParsedCIDRs...)
-	scanCIDRs = append([]*net.IPNet(nil), defaultParsedScanCIDRs...)
+func buildCIDRSets(customCIDRs []string) (allCIDRs []*net.IPNet, scanCIDRsV4 []*net.IPNet, scanCIDRsV6 []*net.IPNet) {
+	allCIDRs = make([]*net.IPNet, 0, len(defaultParsedAllCIDRs)+len(customCIDRs))
+	allCIDRs = append(allCIDRs, defaultParsedAllCIDRs...)
+	scanCIDRsV4 = append([]*net.IPNet(nil), defaultParsedScanCIDRs...)
+	scanCIDRsV6 = append([]*net.IPNet(nil), defaultParsedScanCIDRsV6...)
 	if len(customCIDRs) > 0 {
 		custom := parseCIDRList(customCIDRs)
 		allCIDRs = append(allCIDRs, custom...)
-		scanCIDRs = append(scanCIDRs, custom...)
+		for _, n := range custom {
+			if n.IP.To4() != nil {
+				scanCIDRsV4 = append(scanCIDRsV4, n)
+			} else {
+				scanCIDRsV6 = append(scanCIDRsV6, n)
+			}
+		}
 	}
-	return allCIDRs, scanCIDRs
+	return allCIDRs, scanCIDRsV4, scanCIDRsV6
 }
 
 // UpdateOptions dynamically updates Cloudflare optimal IP settings in a thread-safe way.
 func (m *Manager) UpdateOptions(opts Options) {
 	opts = opts.withDefaults()
-	cidrs, scanCIDRs := buildCIDRSets(opts.CustomCIDRs)
+	cidrs, scanCIDRs, scanCIDRsV6 := buildCIDRSets(opts.CustomCIDRs)
 
 	m.mu.Lock()
 	wasEnabled := m.opts.Enabled
+	wasIPv6 := m.opts.IPv6Enabled
 	if opts.CacheFile == "" {
 		opts.CacheFile = m.opts.CacheFile
 	}
@@ -346,6 +473,13 @@ func (m *Manager) UpdateOptions(opts Options) {
 	m.opts = opts
 	m.cidrs = cidrs
 	m.scanCIDRs = scanCIDRs
+	m.scanCIDRsV6 = scanCIDRsV6
+	if !opts.IPv6Enabled {
+		m.ipv6Available = false
+		m.ipv6CheckedAt = time.Time{}
+	} else if !wasIPv6 {
+		m.ipv6CheckedAt = time.Time{}
+	}
 	for i := range m.candidates {
 		m.enrichResultLocked(&m.candidates[i])
 	}
@@ -369,21 +503,35 @@ func (m *Manager) MatchCIDR(ipStr string) string {
 }
 
 func (m *Manager) matchCIDRLocked(ipStr string) string {
-	ip := net.ParseIP(strings.TrimSpace(ipStr))
+	clean := strings.Trim(strings.TrimSpace(ipStr), "[]")
+	ip := net.ParseIP(clean)
 	if ip == nil {
 		return ""
 	}
-	ip4 := ip.To4()
-	if ip4 == nil {
+	if ip4 := ip.To4(); ip4 != nil {
+		for _, n := range m.scanCIDRs {
+			if n.IP.To4() != nil && n.Contains(ip4) {
+				return n.String()
+			}
+		}
+		for _, n := range m.cidrs {
+			if n.IP.To4() != nil && n.Contains(ip4) {
+				return n.String()
+			}
+		}
 		return ""
 	}
-	for _, n := range m.scanCIDRs {
-		if n.Contains(ip4) {
+	ip16 := ip.To16()
+	if ip16 == nil {
+		return ""
+	}
+	for _, n := range m.scanCIDRsV6 {
+		if n.IP.To4() == nil && n.Contains(ip16) {
 			return n.String()
 		}
 	}
 	for _, n := range m.cidrs {
-		if n.Contains(ip4) {
+		if n.IP.To4() == nil && n.Contains(ip16) {
 			return n.String()
 		}
 	}
@@ -393,6 +541,9 @@ func (m *Manager) matchCIDRLocked(ipStr string) string {
 func (m *Manager) enrichResultLocked(r *IPResult) {
 	if r == nil {
 		return
+	}
+	if r.IPVersion == 0 {
+		r.IPVersion = ipVersionString(r.IP)
 	}
 	if r.CIDR == "" {
 		r.CIDR = m.matchCIDRLocked(r.IP)
@@ -636,16 +787,22 @@ func (m *Manager) needsInitialScan() bool {
 
 // TriggerScan launches an asynchronous full Cloudflare optimal IP scan if one is not already running.
 func (m *Manager) TriggerScan() bool {
-	return m.triggerScanMode(false)
+	return m.triggerScanMode(false, false)
+}
+
+// TriggerForceScan launches an asynchronous full scan that bypasses Gemini TTL caching
+// and refreshes local IPv6 connectivity detection.
+func (m *Manager) TriggerForceScan() bool {
+	return m.triggerScanMode(false, true)
 }
 
 // TriggerPoolScan launches an asynchronous fast re-benchmark of the elite cached pool.
 // If the pool is empty, it falls back to a full scan.
 func (m *Manager) TriggerPoolScan() bool {
-	return m.triggerScanMode(true)
+	return m.triggerScanMode(true, false)
 }
 
-func (m *Manager) triggerScanMode(poolOnly bool) bool {
+func (m *Manager) triggerScanMode(poolOnly, forceRefresh bool) bool {
 	m.mu.Lock()
 	if !m.opts.Enabled || m.scanning {
 		m.mu.Unlock()
@@ -660,20 +817,24 @@ func (m *Manager) triggerScanMode(poolOnly bool) bool {
 	m.mu.Unlock()
 
 	go func() {
-		m.runScanWithEscalation(context.Background(), poolOnly, poolOnly)
+		m.runScanWithOptions(context.Background(), poolOnly, poolOnly, forceRefresh)
 	}()
 	return true
 }
 
-// SelectIP manually pins a specific IPv4 address (or clears manual override when ip == "").
+// SelectIP manually pins a specific IPv4 or IPv6 address (or clears manual override when ip == "").
 func (m *Manager) SelectIP(ip string) error {
-	trimmed := strings.TrimSpace(ip)
+	trimmed := strings.Trim(strings.TrimSpace(ip), "[]")
 	if trimmed != "" {
 		parsed := net.ParseIP(trimmed)
-		if parsed == nil || parsed.To4() == nil {
-			return fmt.Errorf("invalid IPv4 address %q", ip)
+		if parsed == nil {
+			return fmt.Errorf("invalid IP address %q", ip)
 		}
-		trimmed = parsed.To4().String()
+		if ip4 := parsed.To4(); ip4 != nil {
+			trimmed = ip4.String()
+		} else {
+			trimmed = parsed.String()
+		}
 	}
 
 	m.mu.Lock()
@@ -820,8 +981,15 @@ func (m *Manager) Snapshot() Snapshot {
 		geminiSafe = GeminiSafety(countryCode)
 	}
 
+	cidrCount := len(m.scanCIDRs)
+	if m.opts.IPv6Enabled && m.ipv6Available {
+		cidrCount += len(m.scanCIDRsV6)
+	}
+
 	return Snapshot{
 		Enabled:                m.opts.Enabled,
+		IPv6Enabled:            m.opts.IPv6Enabled,
+		IPv6Available:          m.ipv6Available,
 		Scanning:               m.scanning,
 		ScanPhase:              m.scanPhase,
 		TestHost:               m.opts.TestHost,
@@ -839,19 +1007,230 @@ func (m *Manager) Snapshot() Snapshot {
 		LastUpdated:            m.lastUpdated,
 		LastError:              m.lastError,
 		TestedCount:            m.testedCount,
-		CIDRCount:              len(m.scanCIDRs),
+		CIDRCount:              cidrCount,
 		PoolSize:               len(m.pool),
 		ProxyProbeEnabled:      m.proxyDialer != nil,
 		Candidates:             cands,
 	}
 }
 
-func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
-	m.runScanWithEscalation(ctx, poolOnly, false)
+func (m *Manager) detectIPv6Connectivity(ctx context.Context, forceRefresh bool) bool {
+	m.mu.RLock()
+	enabled := m.opts.IPv6Enabled
+	cachedAvail := m.ipv6Available
+	checkedAt := m.ipv6CheckedAt
+	probeFn := m.ipv6ProbeFn
+	m.mu.RUnlock()
+
+	if !enabled {
+		m.mu.Lock()
+		m.ipv6Available = false
+		m.mu.Unlock()
+		return false
+	}
+	if !forceRefresh && !checkedAt.IsZero() && time.Since(checkedAt) < defaultIPv6ProbeCacheTTL {
+		return cachedAvail
+	}
+
+	var avail bool
+	if probeFn != nil {
+		avail = probeFn(ctx)
+	} else {
+		avail = probePublicIPv6(ctx, defaultIPv6ProbeTimeout)
+	}
+
+	m.mu.Lock()
+	m.ipv6Available = avail
+	m.ipv6CheckedAt = time.Now()
+	m.mu.Unlock()
+	return avail
 }
 
-func (m *Manager) runScanWithEscalation(ctx context.Context, poolOnly, allowEscalate bool) {
-	samples, poolSet := m.sampleCandidateIPs(poolOnly)
+func probePublicIPv6(ctx context.Context, timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = defaultIPv6ProbeTimeout
+	}
+	targets := []string{
+		"[2606:4700:4700::1111]:443",
+		"[2400:3200::1]:53",
+		"[2001:4860:4860::8888]:443",
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	resCh := make(chan bool, len(targets))
+	for _, target := range targets {
+		go func(addr string) {
+			d := &net.Dialer{Timeout: timeout}
+			conn, err := d.DialContext(probeCtx, "tcp6", addr)
+			if err == nil {
+				_ = conn.Close()
+				resCh <- true
+				return
+			}
+			resCh <- false
+		}(target)
+	}
+
+	for range targets {
+		if <-resCh {
+			cancel()
+			return true
+		}
+	}
+	return false
+}
+
+type geminiQuotaTracker struct {
+	mu                sync.Mutex
+	forceRefresh      bool
+	now               time.Time
+	ttl               time.Duration
+	earlyStopTarget   int
+	maxLiveProbes     int
+	liveProbes        int
+	tier0Count        int
+	tier0Colos        map[string]struct{}
+	tier0Prefixes     map[string]struct{}
+	contaminatedColos map[string]string
+	poolFresh         map[string]PoolEntry
+}
+
+func (m *Manager) newGeminiQuotaTrackerLocked(now time.Time, forceRefresh bool) *geminiQuotaTracker {
+	ttl := m.geminiCacheTTL
+	if ttl <= 0 {
+		ttl = defaultGeminiCacheTTL
+	}
+	earlyStop := m.geminiEarlyStopCount
+	if earlyStop <= 0 {
+		earlyStop = defaultGeminiEarlyStopCount
+	}
+	maxProbes := m.geminiMaxLiveProbes
+	if maxProbes <= 0 {
+		maxProbes = defaultGeminiMaxLiveProbes
+	}
+	if forceRefresh && maxProbes < defaultGeminiMaxLiveProbesForce {
+		maxProbes = defaultGeminiMaxLiveProbesForce
+	}
+
+	contaminated := make(map[string]string)
+	poolFresh := make(map[string]PoolEntry, len(m.pool))
+	for ip, e := range m.pool {
+		if e == nil {
+			continue
+		}
+		colo := strings.ToUpper(strings.TrimSpace(e.Colo))
+		if e.GeminiChecked && colo != "" &&
+			(e.GeminiStatus == "restricted" || e.GeminiStatus == "blocked" || e.GeminiStatus == "unstable") {
+			contaminated[colo] = e.GeminiRegion
+		}
+		if e.GeminiChecked && e.GeminiStatus == "available" && e.GeminiCheckedAt != "" {
+			poolFresh[ip] = *e
+		}
+	}
+
+	return &geminiQuotaTracker{
+		forceRefresh:      forceRefresh,
+		now:               now,
+		ttl:               ttl,
+		earlyStopTarget:   earlyStop,
+		maxLiveProbes:     maxProbes,
+		tier0Colos:        make(map[string]struct{}),
+		tier0Prefixes:     make(map[string]struct{}),
+		contaminatedColos: contaminated,
+		poolFresh:         poolFresh,
+	}
+}
+
+func (t *geminiQuotaTracker) tryReuse(r IPResult) (status, region, checkedAt string, ok bool) {
+	if t == nil || t.forceRefresh {
+		return "", "", "", false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	entry, exists := t.poolFresh[r.IP]
+	if !exists || !entry.GeminiChecked || entry.GeminiStatus != "available" || entry.GeminiCheckedAt == "" {
+		return "", "", "", false
+	}
+	ts, err := time.Parse(time.RFC3339, entry.GeminiCheckedAt)
+	if err != nil {
+		return "", "", "", false
+	}
+	age := t.now.Sub(ts)
+	if age < 0 || age > t.ttl {
+		return "", "", "", false
+	}
+
+	colo := strings.ToUpper(strings.TrimSpace(r.Colo))
+	if colo == "" {
+		colo = strings.ToUpper(strings.TrimSpace(entry.Colo))
+	}
+	if colo != "" {
+		if _, bad := t.contaminatedColos[colo]; bad {
+			return "", "", "", false
+		}
+	}
+	return entry.GeminiStatus, entry.GeminiRegion, entry.GeminiCheckedAt, true
+}
+
+func (t *geminiQuotaTracker) acquireLiveProbeSlot() bool {
+	if t == nil {
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.maxLiveProbes > 0 && t.liveProbes >= t.maxLiveProbes {
+		return false
+	}
+	if !t.forceRefresh && t.earlyStopTarget > 0 && t.tier0Count >= t.earlyStopTarget {
+		if len(t.tier0Colos) >= 2 || len(t.tier0Prefixes) >= 3 {
+			return false
+		}
+	}
+	t.liveProbes++
+	return true
+}
+
+func (t *geminiQuotaTracker) record(r IPResult) {
+	if t == nil || !r.GeminiChecked {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	colo := strings.ToUpper(strings.TrimSpace(r.Colo))
+	switch r.GeminiStatus {
+	case "restricted", "blocked":
+		if colo != "" {
+			t.contaminatedColos[colo] = r.GeminiRegion
+		}
+	case "available":
+		if colo != "" {
+			if _, bad := t.contaminatedColos[colo]; bad {
+				return
+			}
+		}
+		if r.ProxyLossRate < 1.0 && r.GoogleLatencyMs > 0 && r.GoogleLatencyMs <= defaultGeminiEarlyStopMaxLatencyMs {
+			t.tier0Count++
+			if colo != "" {
+				t.tier0Colos[colo] = struct{}{}
+			}
+			if pk := prefixKey(r.IP); pk != "" {
+				t.tier0Prefixes[pk] = struct{}{}
+			}
+		}
+	}
+}
+
+func (m *Manager) runScan(ctx context.Context, poolOnly bool) {
+	m.runScanWithOptions(ctx, poolOnly, false, false)
+}
+
+func (m *Manager) runScanWithOptions(ctx context.Context, poolOnly, allowEscalate, forceRefresh bool) {
+	useIPv6 := m.detectIPv6Connectivity(ctx, forceRefresh)
+	samples, poolSet := m.sampleCandidateIPsWithV6(poolOnly, useIPv6)
 	stage1 := m.probeBatch(ctx, samples)
 
 	sort.Slice(stage1, func(i, j int) bool {
@@ -878,7 +1257,7 @@ func (m *Manager) runScanWithEscalation(ctx context.Context, poolOnly, allowEsca
 			m.scanPhase = "edge"
 			m.mu.Unlock()
 			log.Printf("[cfip] pool scan found 0 reachable IPs, escalating to full CIDR scan")
-			m.runScanWithEscalation(ctx, false, false)
+			m.runScanWithOptions(ctx, false, false, forceRefresh)
 			return
 		}
 		m.scanning = false
@@ -899,6 +1278,11 @@ func (m *Manager) runScanWithEscalation(ctx context.Context, poolOnly, allowEsca
 	geminiURL := m.geminiTestURL
 	roundDelay := m.googleRoundDelay
 	insecureSkip := m.insecureSkipVerify
+	geminiFn := m.geminiCheckFn
+	if geminiFn == nil {
+		geminiFn = checkGemini
+	}
+	geminiTracker := m.newGeminiQuotaTrackerLocked(now, forceRefresh)
 	for i := range stage1 {
 		m.enrichResultLocked(&stage1[i])
 		if poolSet[stage1[i].IP] {
@@ -1053,10 +1437,22 @@ func (m *Manager) runScanWithEscalation(ctx context.Context, poolOnly, allowEsca
 					allResults[idx].GoogleJitterMs = jit
 					allResults[idx].ProxyLossRate = pLoss
 					if okCnt > 0 {
-						gem := checkGemini(ctx, dialFn, geminiURL, insecureSkip)
-						allResults[idx].GeminiChecked = true
-						allResults[idx].GeminiStatus = gem.Status
-						allResults[idx].GeminiRegion = gem.Region
+						if st, reg, checkedAt, reused := geminiTracker.tryReuse(allResults[idx]); reused {
+							allResults[idx].GeminiChecked = true
+							allResults[idx].GeminiStatus = st
+							allResults[idx].GeminiRegion = reg
+							allResults[idx].GeminiCheckedAt = checkedAt
+							allResults[idx].GeminiCached = true
+							geminiTracker.record(allResults[idx])
+						} else if geminiTracker.acquireLiveProbeSlot() {
+							gem := geminiFn(ctx, dialFn, geminiURL, insecureSkip)
+							allResults[idx].GeminiChecked = true
+							allResults[idx].GeminiStatus = gem.Status
+							allResults[idx].GeminiRegion = gem.Region
+							allResults[idx].GeminiCheckedAt = nowISO
+							allResults[idx].GeminiCached = false
+							geminiTracker.record(allResults[idx])
+						}
 					}
 				}
 			}()
@@ -1146,10 +1542,22 @@ func (m *Manager) runScanWithEscalation(ctx context.Context, poolOnly, allowEsca
 						finalResults[i].GoogleJitterMs = jit
 						finalResults[i].ProxyLossRate = pLoss
 						if okCnt > 0 {
-							gem := checkGemini(ctx, dialFn, geminiURL, insecureSkip)
-							finalResults[i].GeminiChecked = true
-							finalResults[i].GeminiStatus = gem.Status
-							finalResults[i].GeminiRegion = gem.Region
+							if st, reg, checkedAt, reused := geminiTracker.tryReuse(finalResults[i]); reused {
+								finalResults[i].GeminiChecked = true
+								finalResults[i].GeminiStatus = st
+								finalResults[i].GeminiRegion = reg
+								finalResults[i].GeminiCheckedAt = checkedAt
+								finalResults[i].GeminiCached = true
+								geminiTracker.record(finalResults[i])
+							} else if geminiTracker.acquireLiveProbeSlot() {
+								gem := geminiFn(ctx, dialFn, geminiURL, insecureSkip)
+								finalResults[i].GeminiChecked = true
+								finalResults[i].GeminiStatus = gem.Status
+								finalResults[i].GeminiRegion = gem.Region
+								finalResults[i].GeminiCheckedAt = nowISO
+								finalResults[i].GeminiCached = false
+								geminiTracker.record(finalResults[i])
+							}
 						}
 					}
 				}()
@@ -1202,7 +1610,7 @@ func (m *Manager) runScanWithEscalation(ctx context.Context, poolOnly, allowEsca
 		m.scanPhase = "edge"
 		m.mu.Unlock()
 		log.Printf("[cfip] pool scan yielded degraded/insufficient IPs (count=%d), escalating to full CIDR scan", len(finalResults))
-		m.runScanWithEscalation(ctx, false, false)
+		m.runScanWithOptions(ctx, false, false, forceRefresh)
 		return
 	}
 
@@ -1366,16 +1774,21 @@ func sortResultsByScore(items []IPResult) {
 	})
 }
 
-func slash24Key(ipStr string) string {
-	ip := net.ParseIP(strings.TrimSpace(ipStr))
+func prefixKey(ipStr string) string {
+	clean := strings.Trim(strings.TrimSpace(ipStr), "[]")
+	ip := net.ParseIP(clean)
 	if ip == nil {
 		return ""
 	}
-	ip4 := ip.To4()
-	if ip4 == nil {
+	if ip4 := ip.To4(); ip4 != nil {
+		return fmt.Sprintf("v4:%d.%d.%d", ip4[0], ip4[1], ip4[2])
+	}
+	ip16 := ip.To16()
+	if ip16 == nil {
 		return ""
 	}
-	return fmt.Sprintf("%d.%d.%d", ip4[0], ip4[1], ip4[2])
+	return fmt.Sprintf("v6:%02x%02x:%02x%02x:%02x%02x",
+		ip16[0], ip16[1], ip16[2], ip16[3], ip16[4], ip16[5])
 }
 
 func selectDiverseResults(sorted []IPResult, limit, maxPerCIDR int) []IPResult {
@@ -1390,18 +1803,18 @@ func selectDiverseResults(sorted []IPResult, limit, maxPerCIDR int) []IPResult {
 
 	selected := make([]IPResult, 0, limit)
 	usedIP := make(map[string]bool, limit)
-	usedSlash24 := make(map[string]bool, limit)
+	usedPrefix := make(map[string]bool, limit)
 	cidrCounts := make(map[string]int, 16)
 
-	canAdd := func(r IPResult, enforceCIDR, enforceSlash24 bool) bool {
+	canAdd := func(r IPResult, enforceCIDR, enforcePrefix bool) bool {
 		if usedIP[r.IP] {
 			return false
 		}
 		if enforceCIDR && r.CIDR != "" && cidrCounts[r.CIDR] >= maxPerCIDR {
 			return false
 		}
-		if enforceSlash24 {
-			if s24 := slash24Key(r.IP); s24 != "" && usedSlash24[s24] {
+		if enforcePrefix {
+			if pk := prefixKey(r.IP); pk != "" && usedPrefix[pk] {
 				return false
 			}
 		}
@@ -1414,8 +1827,8 @@ func selectDiverseResults(sorted []IPResult, limit, maxPerCIDR int) []IPResult {
 		if r.CIDR != "" {
 			cidrCounts[r.CIDR]++
 		}
-		if s24 := slash24Key(r.IP); s24 != "" {
-			usedSlash24[s24] = true
+		if pk := prefixKey(r.IP); pk != "" {
+			usedPrefix[pk] = true
 		}
 	}
 
@@ -1638,6 +2051,11 @@ func (m *Manager) updatePoolLocked(results []IPResult, testedSet map[string]bool
 		healthySeen[r.IP] = true
 		geminiRestricted := r.GeminiChecked && r.GeminiSafe == "restricted"
 		if entry, exists := m.pool[r.IP]; exists {
+			if r.IPVersion != 0 {
+				entry.IPVersion = r.IPVersion
+			} else if entry.IPVersion == 0 {
+				entry.IPVersion = ipVersionString(r.IP)
+			}
 			entry.CIDR = r.CIDR
 			entry.Colo = r.Colo
 			entry.CountryCode = r.CountryCode
@@ -1653,6 +2071,11 @@ func (m *Manager) updatePoolLocked(results []IPResult, testedSet map[string]bool
 				entry.GeminiStatus = r.GeminiStatus
 				entry.GeminiRegion = r.GeminiRegion
 				entry.GeminiChecked = true
+				if r.GeminiCheckedAt != "" {
+					entry.GeminiCheckedAt = r.GeminiCheckedAt
+				} else if !r.GeminiCached {
+					entry.GeminiCheckedAt = nowISO
+				}
 			}
 			entry.GeminiSafe = r.GeminiSafe
 			if entry.Score > 0 {
@@ -1673,8 +2096,17 @@ func (m *Manager) updatePoolLocked(results []IPResult, testedSet map[string]bool
 				entry.LastGoodAt = nowISO
 			}
 		} else if !geminiRestricted {
+			ipVer := r.IPVersion
+			if ipVer == 0 {
+				ipVer = ipVersionString(r.IP)
+			}
+			gemAt := r.GeminiCheckedAt
+			if r.GeminiChecked && gemAt == "" {
+				gemAt = nowISO
+			}
 			m.pool[r.IP] = &PoolEntry{
 				IP:              r.IP,
+				IPVersion:       ipVer,
 				CIDR:            r.CIDR,
 				Colo:            r.Colo,
 				CountryCode:     r.CountryCode,
@@ -1688,6 +2120,7 @@ func (m *Manager) updatePoolLocked(results []IPResult, testedSet map[string]bool
 				GeminiRegion:    r.GeminiRegion,
 				GeminiSafe:      r.GeminiSafe,
 				GeminiChecked:   r.GeminiChecked,
+				GeminiCheckedAt: gemAt,
 				ProxyTested:     r.ProxyTested,
 				SuccessCount:    1,
 				LastTestedAt:    nowISO,
@@ -1852,6 +2285,7 @@ func (m *Manager) probeOneIP(ctx context.Context, ip string) (IPResult, error) {
 	}
 	return IPResult{
 		IP:        ip,
+		IPVersion: ipVersionString(ip),
 		LatencyMs: ms,
 		Colo:      colo,
 		TestedAt:  time.Now().UTC().Format(time.RFC3339),
@@ -1870,6 +2304,11 @@ func extractTraceField(body, key string) string {
 }
 
 func (m *Manager) sampleCandidateIPs(poolOnly bool) ([]string, map[string]bool) {
+	useIPv6 := m.detectIPv6Connectivity(context.Background(), false)
+	return m.sampleCandidateIPsWithV6(poolOnly, useIPv6)
+}
+
+func (m *Manager) sampleCandidateIPsWithV6(poolOnly, useIPv6 bool) ([]string, map[string]bool) {
 	m.mu.RLock()
 	sampleCount := m.opts.SampleCount
 	if sampleCount <= 0 {
@@ -1878,12 +2317,25 @@ func (m *Manager) sampleCandidateIPs(poolOnly bool) ([]string, map[string]bool) 
 	currentIP := m.currentIP
 	poolEntries := make([]*PoolEntry, 0, len(m.pool))
 	for _, e := range m.pool {
+		if !useIPv6 && ipVersionString(e.IP) == 6 {
+			continue
+		}
 		poolEntries = append(poolEntries, e)
 	}
-	prevCands := make([]IPResult, len(m.candidates))
-	copy(prevCands, m.candidates)
-	scanCIDRs := make([]*net.IPNet, len(m.scanCIDRs))
-	copy(scanCIDRs, m.scanCIDRs)
+	prevCands := make([]IPResult, 0, len(m.candidates))
+	for _, c := range m.candidates {
+		if !useIPv6 && ipVersionString(c.IP) == 6 {
+			continue
+		}
+		prevCands = append(prevCands, c)
+	}
+	scanCIDRsV4 := make([]*net.IPNet, len(m.scanCIDRs))
+	copy(scanCIDRsV4, m.scanCIDRs)
+	var scanCIDRsV6 []*net.IPNet
+	if useIPv6 {
+		scanCIDRsV6 = make([]*net.IPNet, len(m.scanCIDRsV6))
+		copy(scanCIDRsV6, m.scanCIDRsV6)
+	}
 	m.mu.RUnlock()
 
 	sort.Slice(poolEntries, func(i, j int) bool {
@@ -1892,7 +2344,7 @@ func (m *Manager) sampleCandidateIPs(poolOnly bool) ([]string, map[string]bool) 
 
 	poolSet := make(map[string]bool, len(poolEntries)+1)
 	seen := make(map[string]struct{}, sampleCount+16)
-	seenSlash24 := make(map[string]struct{}, sampleCount+16)
+	seenPrefix := make(map[string]struct{}, sampleCount+16)
 	out := make([]string, 0, sampleCount+16)
 
 	addIP := func(ip string) bool {
@@ -1903,14 +2355,14 @@ func (m *Manager) sampleCandidateIPs(poolOnly bool) ([]string, map[string]bool) 
 			return false
 		}
 		seen[ip] = struct{}{}
-		if s24 := slash24Key(ip); s24 != "" {
-			seenSlash24[s24] = struct{}{}
+		if pk := prefixKey(ip); pk != "" {
+			seenPrefix[pk] = struct{}{}
 		}
 		out = append(out, ip)
 		return true
 	}
 
-	if currentIP != "" {
+	if currentIP != "" && (useIPv6 || ipVersionString(currentIP) != 6) {
 		addIP(currentIP)
 	}
 	for _, e := range poolEntries {
@@ -1934,16 +2386,17 @@ func (m *Manager) sampleCandidateIPs(poolOnly bool) ([]string, map[string]bool) 
 		}
 	}
 
-	if len(scanCIDRs) == 0 {
+	if len(scanCIDRsV4) == 0 && len(scanCIDRsV6) == 0 {
 		return out, poolSet
 	}
 
-	// 25% of remaining sample budget: /24 neighborhood exploration around top pool & Asia-Pacific IPs.
+	// 25% of remaining sample budget: /24 (IPv4) or /48 (IPv6) neighborhood exploration
+	// around top pool & Asia-Pacific IPs.
 	remaining := sampleCount - len(out)
 	if remaining > 0 && len(poolEntries) > 0 {
 		neighborBudget := remaining / 4
-		var seedPrefixes []string
-		seenPrefix := make(map[string]bool)
+		var seedIPs []string
+		seenSeedPrefix := make(map[string]bool)
 		// Prioritize Asia-Pacific pool entries first, then top-scored pool entries.
 		for _, wantAPAC := range []bool{true, false} {
 			for _, e := range poolEntries {
@@ -1953,27 +2406,30 @@ func (m *Manager) sampleCandidateIPs(poolOnly bool) ([]string, map[string]bool) 
 				if wantAPAC && !IsAsiaPacificCountry(e.CountryCode) {
 					continue
 				}
-				if s24 := slash24Key(e.IP); s24 != "" && !seenPrefix[s24] {
-					seenPrefix[s24] = true
-					seedPrefixes = append(seedPrefixes, s24)
-					if len(seedPrefixes) >= 12 {
+				if pk := prefixKey(e.IP); pk != "" && !seenSeedPrefix[pk] {
+					seenSeedPrefix[pk] = true
+					seedIPs = append(seedIPs, e.IP)
+					if len(seedIPs) >= 12 {
 						break
 					}
 				}
 			}
-			if len(seedPrefixes) >= 12 {
+			if len(seedIPs) >= 12 {
 				break
 			}
 		}
-		if len(seedPrefixes) > 0 && neighborBudget > 0 {
+		if len(seedIPs) > 0 && neighborBudget > 0 {
 			addedNeighbor := 0
 			for round := 0; addedNeighbor < neighborBudget && round < 4; round++ {
-				for _, prefix := range seedPrefixes {
+				for _, seedIP := range seedIPs {
 					if addedNeighbor >= neighborBudget || len(out) >= sampleCount {
 						break
 					}
 					for attempt := 0; attempt < 6; attempt++ {
-						ip := fmt.Sprintf("%s.%d", prefix, 1+rand.IntN(254))
+						ip := randomNeighborIP(seedIP)
+						if ip == "" {
+							break
+						}
 						if _, dup := seen[ip]; !dup && addIP(ip) {
 							addedNeighbor++
 							break
@@ -1984,74 +2440,178 @@ func (m *Manager) sampleCandidateIPs(poolOnly bool) ([]string, map[string]bool) 
 		}
 	}
 
-	// 75% of remaining budget: uniform round-robin exploration across all scanCIDRs.
-	rand.Shuffle(len(scanCIDRs), func(i, j int) {
-		scanCIDRs[i], scanCIDRs[j] = scanCIDRs[j], scanCIDRs[i]
-	})
-
-	maxRounds := (sampleCount/len(scanCIDRs) + 3) * 2
-	for round := 0; len(out) < sampleCount && round < maxRounds; round++ {
-		addedThisRound := false
-		for _, n := range scanCIDRs {
-			if len(out) >= sampleCount {
-				break
-			}
-			var picked string
-			for attempt := 0; attempt < 6; attempt++ {
-				ip := randomUsableIP(n)
-				if ip == "" {
+	sampleFromCIDRs := func(cidrs []*net.IPNet, budget int) {
+		if len(cidrs) == 0 || budget <= 0 {
+			return
+		}
+		rand.Shuffle(len(cidrs), func(i, j int) {
+			cidrs[i], cidrs[j] = cidrs[j], cidrs[i]
+		})
+		added := 0
+		maxRounds := (budget/len(cidrs) + 3) * 2
+		for round := 0; added < budget && len(out) < sampleCount && round < maxRounds; round++ {
+			addedThisRound := false
+			for _, n := range cidrs {
+				if added >= budget || len(out) >= sampleCount {
 					break
 				}
-				if _, dup := seen[ip]; dup {
-					continue
-				}
-				if s24 := slash24Key(ip); s24 != "" {
-					if _, dup24 := seenSlash24[s24]; dup24 && attempt < 4 {
+				var picked string
+				for attempt := 0; attempt < 6; attempt++ {
+					ip := randomUsableIP(n)
+					if ip == "" {
+						break
+					}
+					if _, dup := seen[ip]; dup {
 						continue
 					}
+					if pk := prefixKey(ip); pk != "" {
+						if _, dupPrefix := seenPrefix[pk]; dupPrefix && attempt < 4 {
+							continue
+						}
+					}
+					picked = ip
+					break
 				}
-				picked = ip
+				if picked != "" && addIP(picked) {
+					added++
+					addedThisRound = true
+				}
+			}
+			if !addedThisRound {
 				break
 			}
-			if picked != "" && addIP(picked) {
-				addedThisRound = true
-			}
 		}
-		if !addedThisRound {
-			break
+	}
+
+	// Remaining budget: ~25% IPv6 + ~75% IPv4 when dual-stack IPv6 is available; 100% IPv4 otherwise.
+	remBudget := sampleCount - len(out)
+	if remBudget > 0 {
+		if useIPv6 && len(scanCIDRsV6) > 0 {
+			v6Budget := remBudget / 4
+			if len(scanCIDRsV4) == 0 {
+				v6Budget = remBudget
+			} else if v6Budget < len(scanCIDRsV6) && remBudget >= len(scanCIDRsV6)*2 {
+				v6Budget = len(scanCIDRsV6)
+			} else if v6Budget == 0 {
+				v6Budget = 1
+			}
+			sampleFromCIDRs(scanCIDRsV6, v6Budget)
+			sampleFromCIDRs(scanCIDRsV4, sampleCount-len(out))
+			if len(out) < sampleCount {
+				sampleFromCIDRs(scanCIDRsV6, sampleCount-len(out))
+			}
+		} else {
+			sampleFromCIDRs(scanCIDRsV4, remBudget)
 		}
 	}
 	return out, poolSet
 }
 
+func randomNeighborIP(seedIP string) string {
+	ip := net.ParseIP(strings.Trim(strings.TrimSpace(seedIP), "[]"))
+	if ip == nil {
+		return ""
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return fmt.Sprintf("%d.%d.%d.%d", ip4[0], ip4[1], ip4[2], 1+rand.IntN(254))
+	}
+	ip16 := ip.To16()
+	if ip16 == nil {
+		return ""
+	}
+	var b [16]byte
+	copy(b[:6], ip16[:6])
+	for attempt := 0; attempt < 6; attempt++ {
+		hi := rand.Uint64()
+		lo := rand.Uint64()
+		b[6] = byte(hi >> 8)
+		b[7] = byte(hi)
+		binary.BigEndian.PutUint64(b[8:16], lo)
+		if lo == 0 || lo == ^uint64(0) {
+			continue
+		}
+		cand := net.IP(b[:])
+		if cfDNSv6Prefix != nil && cfDNSv6Prefix.Contains(cand) {
+			continue
+		}
+		return cand.String()
+	}
+	b[15] = 1
+	return net.IP(b[:]).String()
+}
+
 func randomUsableIP(n *net.IPNet) string {
-	ip4 := n.IP.To4()
-	if ip4 == nil {
+	if n == nil {
+		return ""
+	}
+	if ip4 := n.IP.To4(); ip4 != nil {
+		ones, bits := n.Mask.Size()
+		if bits != 32 || ones >= 31 {
+			return ""
+		}
+		base := binary.BigEndian.Uint32(ip4)
+		hostCount := uint32(1) << (32 - ones)
+		if hostCount <= 2 {
+			return ""
+		}
+
+		for attempt := 0; attempt < 8; attempt++ {
+			offset := 1 + rand.Uint32N(hostCount-2)
+			candidate := base + offset
+			lastOctet := byte(candidate)
+			if lastOctet == 0 || lastOctet == 255 {
+				continue
+			}
+			var b [4]byte
+			binary.BigEndian.PutUint32(b[:], candidate)
+			return net.IP(b[:]).String()
+		}
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], base+1)
+		return net.IP(b[:]).String()
+	}
+
+	ip16 := n.IP.To16()
+	if ip16 == nil {
 		return ""
 	}
 	ones, bits := n.Mask.Size()
-	if bits != 32 || ones >= 31 {
+	if bits != 128 || ones >= 127 {
 		return ""
 	}
-	base := binary.BigEndian.Uint32(ip4)
-	hostCount := uint32(1) << (32 - ones)
-	if hostCount <= 2 {
-		return ""
-	}
+	baseHi := binary.BigEndian.Uint64(ip16[0:8])
+	baseLo := binary.BigEndian.Uint64(ip16[8:16])
+	maskHi := binary.BigEndian.Uint64(n.Mask[0:8])
+	maskLo := binary.BigEndian.Uint64(n.Mask[8:16])
+	baseHi &= maskHi
+	baseLo &= maskLo
+	hostMaskHi := ^maskHi
+	hostMaskLo := ^maskLo
 
-	for attempt := 0; attempt < 8; attempt++ {
-		offset := 1 + rand.Uint32N(hostCount-2)
-		candidate := base + offset
-		lastOctet := byte(candidate)
-		if lastOctet == 0 || lastOctet == 255 {
+	avoidDNS := cfDNSv6Prefix != nil && !cfDNSv6Prefix.Contains(n.IP)
+
+	for attempt := 0; attempt < 12; attempt++ {
+		rHi := rand.Uint64() & hostMaskHi
+		rLo := rand.Uint64() & hostMaskLo
+		if rHi == 0 && rLo == 0 {
 			continue
 		}
-		var b [4]byte
-		binary.BigEndian.PutUint32(b[:], candidate)
-		return net.IP(b[:]).String()
+		if rHi == hostMaskHi && rLo == hostMaskLo {
+			continue
+		}
+		var b [16]byte
+		binary.BigEndian.PutUint64(b[0:8], baseHi|rHi)
+		binary.BigEndian.PutUint64(b[8:16], baseLo|rLo)
+		cand := net.IP(b[:])
+		if avoidDNS && cfDNSv6Prefix.Contains(cand) {
+			continue
+		}
+		return cand.String()
 	}
-	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], base+1)
+
+	var b [16]byte
+	binary.BigEndian.PutUint64(b[0:8], baseHi)
+	binary.BigEndian.PutUint64(b[8:16], baseLo|1)
 	return net.IP(b[:]).String()
 }
 
@@ -2088,6 +2648,9 @@ func (m *Manager) loadCache() {
 			e := st.Pool[i]
 			if e.IP != "" {
 				cp := e
+				if cp.IPVersion == 0 {
+					cp.IPVersion = ipVersionString(cp.IP)
+				}
 				m.pool[e.IP] = &cp
 			}
 		}
@@ -2105,18 +2668,27 @@ func (m *Manager) loadCache() {
 			if lastAt == "" {
 				lastAt = nowISO
 			}
+			ipVer := c.IPVersion
+			if ipVer == 0 {
+				ipVer = ipVersionString(c.IP)
+			}
 			m.pool[c.IP] = &PoolEntry{
-				IP:           c.IP,
-				CIDR:         c.CIDR,
-				Colo:         c.Colo,
-				CountryCode:  c.CountryCode,
-				Location:     c.Location,
-				Score:        score,
-				LatencyMs:    c.LatencyMs,
-				GeminiSafe:   c.GeminiSafe,
-				SuccessCount: 1,
-				LastTestedAt: lastAt,
-				LastGoodAt:   lastAt,
+				IP:              c.IP,
+				IPVersion:       ipVer,
+				CIDR:            c.CIDR,
+				Colo:            c.Colo,
+				CountryCode:     c.CountryCode,
+				Location:        c.Location,
+				Score:           score,
+				LatencyMs:       c.LatencyMs,
+				GeminiSafe:      c.GeminiSafe,
+				GeminiStatus:    c.GeminiStatus,
+				GeminiRegion:    c.GeminiRegion,
+				GeminiChecked:   c.GeminiChecked,
+				GeminiCheckedAt: c.GeminiCheckedAt,
+				SuccessCount:    1,
+				LastTestedAt:    lastAt,
+				LastGoodAt:      lastAt,
 			}
 		}
 	}
