@@ -10,17 +10,16 @@ Cross-platform Go proxy client (**Windows / macOS / Linux**) supporting **VLESS 
   - `direct://` — Direct TCP outbound.
   - Modular `internal/outbound` registry makes adding new protocols (`trojan`, `shadowsocks`, `vmess`, etc.) straightforward.
 - **Local Inbound Protocols**:
-  - **Mixed Proxy (`127.0.0.1:1180`)**: Single port serving **SOCKS5** (RFC 1928, remote domain resolution), **HTTP** proxy, and **HTTPS CONNECT** tunnel.
+  - **Unified SmartPAC Proxy + PAC Server + Dashboard (`127.0.0.1:1180`)**: Single port serving **SOCKS5** (RFC 1928, TCP + UDP ASSOCIATE), **HTTP** proxy, **HTTPS CONNECT** tunnel with SmartPAC self-learning routing, `[http://127.0.0.1:1180/proxy.pac.txt](http://127.0.0.1:1180/proxy.pac.txt)` (legacy aliases `/1180.pac.txt` and `/pac`), and Web UI `[http://127.0.0.1:1180/](http://127.0.0.1:1180/)`.
   - **HTTPS TLS Proxy (optional `--https-listen 127.0.0.1:1182`)**: TLS-wrapped HTTPS proxy listener with custom or auto-generated ECDSA certificate.
-  - **Smart PAC Learner + PAC Server + Dashboard (`127.0.0.1:1181`)**: Serves `http://127.0.0.1:1181/1180.pac.txt` and Web UI `http://127.0.0.1:1181/`, while acting as the fallback learner proxy for unknown `.com` domains.
 - **Zero-Config Startup & Web Configuration**:
-  - Run `smartpac` directly without any `config.json` — it automatically creates/persists settings in `config.json` (next to the binary or in the OS user config directory) and opens the Web Dashboard (`http://127.0.0.1:1181/`) automatically on Windows / first run.
+  - Run `smartpac` directly without any `config.json` — it automatically creates/persists settings in `config.json` (next to the binary or in the OS user config directory) and opens the Web Dashboard (`[http://127.0.0.1:1180/](http://127.0.0.1:1180/)`) automatically on Windows / first run.
   - Use `-silent` to launch silently in the background (or toggle **开机静默启动** and **系统 PAC 代理** directly inside the Web Dashboard).
 - **Dispersed Cloudflare Optimal IP (`cfip`) with Geolocation & Gemini Risk Hints**:
   - Uniformly samples across all non-restricted Cloudflare CIDR blocks (avoiding `104.x` over-concentration) and enforces CIDR/PoP diversity in the candidate table.
   - Annotates every candidate IP and outbound exit IP with PoP region/country/city and Gemini region risk (`safe` vs `restricted`), helping avoid risk-flagged regions.
 - **Self-Learning Smart PAC Engine**:
-  - Strict ES5 `FindProxyForURL(url, host)` compiler (`1180.pac.txt`) with zero blocking DNS calls.
+  - Strict ES5 `FindProxyForURL(url, host)` compiler (`proxy.pac.txt`) with zero blocking DNS calls.
   - L0-L4 classification (LAN/loopback -> `DIRECT`, public IP -> `UPSTREAM`, `.cn` & seed domains -> `DIRECT`, unknown `.com` -> `LEARNER`, other TLDs -> `UPSTREAM`).
   - Dual-channel TLS + HTTP `HEAD` prober (`Direct` vs `Proxy` via active outbound) with gray-zone hysteresis and 2-consecutive-result debounce.
   - Periodic background recheck scanner + Web UI to switch/test/add/remove outbound nodes and lock/recheck domains.
@@ -35,7 +34,7 @@ Download the binary for your OS and run it directly — **no config file require
 ./smartpac
 ```
 
-It opens `http://127.0.0.1:1181/` automatically where you can paste `vless://` / `hysteria2://` links, enable **系统 PAC 代理** (Windows), and turn on **开机静默启动**. Pass `-silent` to start in the background without opening a browser tab.
+It opens `[http://127.0.0.1:1180/](http://127.0.0.1:1180/)` automatically where you can paste `vless://` / `hysteria2://` links, enable **系统 PAC 代理** (Windows), and turn on **开机静默启动**. Pass `-silent` to start in the background without opening a browser tab.
 
 ### CLI / Config File (Optional)
 
@@ -67,11 +66,10 @@ go run ./cmd/smartpac --init-pac
 
 | Endpoint | Default | Purpose |
 | --- | --- | --- |
-| Mixed Proxy | `127.0.0.1:1180` | SOCKS5, HTTP proxy, and HTTPS `CONNECT` tunnel |
+| Unified SmartPAC Proxy | `127.0.0.1:1180` | Self-learning SOCKS5 (TCP/UDP), HTTP proxy, and HTTPS `CONNECT` tunnel |
 | HTTPS TLS Proxy | *(disabled)* | Enable with `--https-listen 127.0.0.1:1182` |
-| Smart PAC Learner | `127.0.0.1:1181` | Learning HTTP/HTTPS/SOCKS5 proxy for unlearned `.com` |
-| PAC File URL | `http://127.0.0.1:1181/1180.pac.txt` | System PAC auto-config URL |
-| Web Dashboard | `http://127.0.0.1:1181/` | Node switcher, latency test, domain lock & recheck UI |
+| PAC File URL | `[http://127.0.0.1:1180/proxy.pac.txt](http://127.0.0.1:1180/proxy.pac.txt)` | System PAC auto-config URL (aliases: `/1180.pac.txt`, `/pac`) |
+| Web Dashboard | `[http://127.0.0.1:1180/](http://127.0.0.1:1180/)` | Node switcher, latency test, domain lock & recheck UI |
 
 ## Cross-Platform Build
 
