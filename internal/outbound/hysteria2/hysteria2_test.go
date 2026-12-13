@@ -79,6 +79,7 @@ func TestParseURI_Hy2SchemeUserPassObfsPin(t *testing.T) {
 
 type fakeHyClient struct {
 	tcpFn   func(addr string) (net.Conn, error)
+	udpFn   func() (client.HyUDPConn, error)
 	closed  atomic.Bool
 	closes  atomic.Int32
 	closeCh chan struct{}
@@ -93,6 +94,9 @@ func (f *fakeHyClient) TCP(addr string) (net.Conn, error) {
 }
 
 func (f *fakeHyClient) UDP() (client.HyUDPConn, error) {
+	if f.udpFn != nil {
+		return f.udpFn()
+	}
 	return nil, errors.New("unsupported")
 }
 
@@ -288,5 +292,135 @@ func TestParseURI_BandwidthAndFastOpen(t *testing.T) {
 	}
 	if cfg2.DownBps != 1_000_000_000/8 {
 		t.Errorf("DownBps = %d, want %d", cfg2.DownBps, 1_000_000_000/8)
+	}
+}
+
+type fakeHyUDPConn struct {
+	mu      sync.Mutex
+	sent    []struct {
+		data []byte
+		addr string
+	}
+	recvCh  chan struct {
+		data []byte
+		addr string
+		err  error
+	}
+	closed  atomic.Bool
+	closeCh chan struct{}
+}
+
+func newFakeHyUDPConn() *fakeHyUDPConn {
+	return &fakeHyUDPConn{
+		recvCh: make(chan struct {
+			data []byte
+			addr string
+			err  error
+		}, 4),
+		closeCh: make(chan struct{}),
+	}
+}
+
+func (u *fakeHyUDPConn) Receive() ([]byte, string, error) {
+	pkt, ok := <-u.recvCh
+	if !ok {
+		return nil, "", net.ErrClosed
+	}
+	return pkt.data, pkt.addr, pkt.err
+}
+
+func (u *fakeHyUDPConn) Send(b []byte, addr string) error {
+	if u.closed.Load() {
+		return net.ErrClosed
+	}
+	cp := append([]byte(nil), b...)
+	u.mu.Lock()
+	u.sent = append(u.sent, struct {
+		data []byte
+		addr string
+	}{data: cp, addr: addr})
+	u.mu.Unlock()
+	return nil
+}
+
+func (u *fakeHyUDPConn) Close() error {
+	if u.closed.CompareAndSwap(false, true) {
+		close(u.closeCh)
+		close(u.recvCh)
+	}
+	return nil
+}
+
+func TestDialPacket_SendReceiveAndRetryOnClosedError(t *testing.T) {
+	var connectCalls atomic.Int32
+	udpConn := newFakeHyUDPConn()
+
+	first := newFakeHyClient(nil)
+	first.udpFn = func() (client.HyUDPConn, error) {
+		return nil, coreErrs.ClosedError{Err: errors.New("quic idle closed")}
+	}
+	second := newFakeHyClient(nil)
+	second.udpFn = func() (client.HyUDPConn, error) {
+		return udpConn, nil
+	}
+
+	ob := &Outbound{
+		cfg:    &Config{Name: "hy2-udp"},
+		client: first,
+		newClient: func() (client.Client, error) {
+			connectCalls.Add(1)
+			return second, nil
+		},
+	}
+	defer ob.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	pc, err := ob.DialPacket(ctx)
+	if err != nil {
+		t.Fatalf("DialPacket retry failed: %v", err)
+	}
+	defer pc.Close()
+
+	select {
+	case <-first.closeCh:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected stale client to be closed")
+	}
+	if connectCalls.Load() != 1 {
+		t.Fatalf("connectCalls = %d, want 1", connectCalls.Load())
+	}
+
+	if n, err := pc.WriteTo([]byte("hello-hy2"), "8.8.8.8:53"); err != nil || n != len("hello-hy2") {
+		t.Fatalf("WriteTo = (%d, %v), want (%d, nil)", n, err, len("hello-hy2"))
+	}
+
+	// Push both IPv4 and domain source addresses to verify ReadFrom address handling.
+	udpConn.recvCh <- struct {
+		data []byte
+		addr string
+		err  error
+	}{data: []byte("reply-ip"), addr: "8.8.8.8:53"}
+	udpConn.recvCh <- struct {
+		data []byte
+		addr string
+		err  error
+	}{data: []byte("reply-dom"), addr: "dns.google:53"}
+
+	buf := make([]byte, 64)
+	n, addr, err := pc.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "reply-ip" {
+		t.Fatalf("ReadFrom IP = (%q, %v), want reply-ip", string(buf[:n]), err)
+	}
+	if _, ok := addr.(*net.UDPAddr); !ok || addr.String() != "8.8.8.8:53" {
+		t.Fatalf("expected *net.UDPAddr 8.8.8.8:53, got %T %v", addr, addr)
+	}
+
+	n, addr, err = pc.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "reply-dom" {
+		t.Fatalf("ReadFrom domain = (%q, %v), want reply-dom", string(buf[:n]), err)
+	}
+	if addr.Network() != "udp" || addr.String() != "dns.google:53" {
+		t.Fatalf("expected udp addr dns.google:53, got %s %s", addr.Network(), addr.String())
 	}
 }

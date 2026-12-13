@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,8 @@ import (
 	"github.com/apernet/hysteria/extras/v2/transport/udphop"
 	"github.com/uekycn-sys/smartpac/internal/outbound"
 )
+
+var _ outbound.PacketOutbound = (*Outbound)(nil)
 
 func init() {
 	factory := func(rawURI string) (outbound.Outbound, error) {
@@ -356,6 +359,107 @@ func (o *Outbound) DialContext(ctx context.Context, network, address string) (ne
 		}
 	}
 	return nil, net.ErrClosed
+}
+
+// DialPacket opens a Hysteria2 UDP session while honoring ctx cancellation and singleflight reconnection.
+func (o *Outbound) DialPacket(ctx context.Context) (outbound.PacketConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	type result struct {
+		conn client.HyUDPConn
+		err  error
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		c, reused, err := o.getOrConnect(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		ch := make(chan result, 1)
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[hysteria2] UDP dial panic: %v", r)
+					ch <- result{err: fmt.Errorf("hysteria2 udp panic: %v", r)}
+				}
+			}()
+			conn, err := c.UDP()
+			ch <- result{conn: conn, err: err}
+		}()
+
+		select {
+		case <-ctx.Done():
+			go func(cl client.Client) {
+				r := <-ch
+				if r.conn != nil {
+					_ = r.conn.Close()
+				}
+				if isClosedErr(r.err) {
+					o.invalidateClient(cl)
+				}
+			}(c)
+			return nil, ctx.Err()
+		case r := <-ch:
+			if isClosedErr(r.err) {
+				o.invalidateClient(c)
+				if reused && attempt == 0 && ctx.Err() == nil {
+					continue
+				}
+			} else if r.err != nil && reused && attempt == 0 && ctx.Err() == nil {
+				o.invalidateClient(c)
+				continue
+			}
+			if r.err != nil {
+				return nil, r.err
+			}
+			return &hyPacketConn{conn: r.conn}, nil
+		}
+	}
+	return nil, net.ErrClosed
+}
+
+type hyPacketConn struct {
+	conn client.HyUDPConn
+}
+
+func (p *hyPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	data, addrStr, err := p.conn.Receive()
+	if err != nil {
+		return 0, nil, err
+	}
+	n := copy(b, data)
+	return n, parsePacketAddr(addrStr), nil
+}
+
+func (p *hyPacketConn) WriteTo(b []byte, addr string) (int, error) {
+	if err := p.conn.Send(b, addr); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+func (p *hyPacketConn) Close() error {
+	return p.conn.Close()
+}
+
+type packetAddr string
+
+func (a packetAddr) Network() string { return "udp" }
+func (a packetAddr) String() string  { return string(a) }
+
+func parsePacketAddr(raw string) net.Addr {
+	host, portStr, err := net.SplitHostPort(raw)
+	if err == nil {
+		if ip := net.ParseIP(host); ip != nil {
+			if port, perr := strconv.Atoi(portStr); perr == nil && port >= 0 && port <= 65535 {
+				return &net.UDPAddr{IP: ip, Port: port}
+			}
+		}
+	}
+	return packetAddr(raw)
 }
 
 // Close closes the underlying Hysteria2 client.

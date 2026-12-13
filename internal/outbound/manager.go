@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,6 +68,19 @@ func (c *trackedConn) Close() error {
 	return c.Conn.Close()
 }
 
+type trackedPacketConn struct {
+	PacketConn
+	mgr       *Manager
+	closeOnce sync.Once
+}
+
+func (c *trackedPacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.mgr.untrackPacketConn(c)
+	})
+	return c.PacketConn.Close()
+}
+
 // Manager manages multiple Outbound instances and routes DialContext calls to the active one.
 type Manager struct {
 	mu         sync.RWMutex
@@ -74,9 +88,10 @@ type Manager struct {
 	activeName string
 	onChange   func(activeName string, uris []string)
 
-	connMu        sync.Mutex
-	activeConns   map[*trackedConn]struct{}
-	connResetters []func()
+	connMu            sync.Mutex
+	activeConns       map[*trackedConn]struct{}
+	activePacketConns map[*trackedPacketConn]struct{}
+	connResetters     []func()
 
 	cfProvider           CFIPFailoverProvider
 	autoSelect           AutoSelectOptions
@@ -97,9 +112,10 @@ type Manager struct {
 // NewManager creates an outbound Manager from a list of node URIs and an optional active node name.
 func NewManager(uris []string, activeName string) (*Manager, error) {
 	m := &Manager{
-		activeConns:   make(map[*trackedConn]struct{}),
-		networkHealth: "unknown",
-		autoOptsCh:    make(chan struct{}, 1),
+		activeConns:       make(map[*trackedConn]struct{}),
+		activePacketConns: make(map[*trackedPacketConn]struct{}),
+		networkHealth:     "unknown",
+		autoOptsCh:        make(chan struct{}, 1),
 	}
 	for _, raw := range uris {
 		if strings.TrimSpace(raw) == "" {
@@ -290,7 +306,12 @@ func (m *Manager) ResetActiveConnections() int {
 	for tc := range m.activeConns {
 		conns = append(conns, tc)
 	}
+	pconns := make([]*trackedPacketConn, 0, len(m.activePacketConns))
+	for pc := range m.activePacketConns {
+		pconns = append(pconns, pc)
+	}
 	m.activeConns = make(map[*trackedConn]struct{})
+	m.activePacketConns = make(map[*trackedPacketConn]struct{})
 	resetters := make([]func(), len(m.connResetters))
 	copy(resetters, m.connResetters)
 	m.connMu.Unlock()
@@ -298,10 +319,13 @@ func (m *Manager) ResetActiveConnections() int {
 	for _, tc := range conns {
 		_ = tc.Conn.Close()
 	}
+	for _, pc := range pconns {
+		_ = pc.PacketConn.Close()
+	}
 	for _, fn := range resetters {
 		fn()
 	}
-	return len(conns)
+	return len(conns) + len(pconns)
 }
 
 func (m *Manager) trackConn(conn net.Conn) net.Conn {
@@ -321,6 +345,26 @@ func (m *Manager) trackConn(conn net.Conn) net.Conn {
 func (m *Manager) untrackConn(tc *trackedConn) {
 	m.connMu.Lock()
 	delete(m.activeConns, tc)
+	m.connMu.Unlock()
+}
+
+func (m *Manager) trackPacketConn(pc PacketConn) PacketConn {
+	if pc == nil {
+		return nil
+	}
+	tpc := &trackedPacketConn{PacketConn: pc, mgr: m}
+	m.connMu.Lock()
+	if m.activePacketConns == nil {
+		m.activePacketConns = make(map[*trackedPacketConn]struct{})
+	}
+	m.activePacketConns[tpc] = struct{}{}
+	m.connMu.Unlock()
+	return tpc
+}
+
+func (m *Manager) untrackPacketConn(tpc *trackedPacketConn) {
+	m.connMu.Lock()
+	delete(m.activePacketConns, tpc)
 	m.connMu.Unlock()
 }
 
@@ -462,6 +506,84 @@ func (m *Manager) DialContext(ctx context.Context, network, address string) (net
 	m.recordFailoverOutcome(failed, nil, 0)
 	if lastErr == nil {
 		lastErr = fmt.Errorf("all outbound proxy candidates failed")
+	}
+	return nil, lastErr
+}
+
+// DialPacket opens an upstream UDP packet connection using the active node if it implements
+// PacketOutbound. When the active node does not support UDP (e.g. TCP-only VLESS) and autoSelect
+// is enabled, it falls back to healthy UDP-capable nodes ordered by health score.
+func (m *Manager) DialPacket(ctx context.Context) (PacketConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	now := time.Now()
+	m.mu.RLock()
+	if len(m.nodes) == 0 {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("no outbound proxy node configured")
+	}
+	autoEnabled := m.autoSelect.Enabled
+
+	var active *managedNode
+	for _, n := range m.nodes {
+		if n.name == m.activeName {
+			active = n
+			break
+		}
+	}
+	if active == nil {
+		active = m.nodes[0]
+	}
+
+	var candidates []PacketOutbound
+	if po, ok := active.outbound.(PacketOutbound); ok {
+		candidates = append(candidates, po)
+	}
+
+	if autoEnabled {
+		var backups []*managedNode
+		for _, n := range m.nodes {
+			if n == active {
+				continue
+			}
+			if _, ok := n.outbound.(PacketOutbound); !ok {
+				continue
+			}
+			if n.health.isInCooldown(now) || n.health.healthState == "degraded" || n.health.consecutiveFails > 0 {
+				continue
+			}
+			backups = append(backups, n)
+		}
+		sort.SliceStable(backups, func(i, j int) bool {
+			return backups[i].health.score > backups[j].health.score
+		})
+		for _, b := range backups {
+			candidates = append(candidates, b.outbound.(PacketOutbound))
+		}
+	}
+	activeName := active.name
+	activeProto := active.outbound.Protocol()
+	m.mu.RUnlock()
+
+	if len(candidates) == 0 {
+		if autoEnabled {
+			return nil, fmt.Errorf("active outbound %q (%s) does not support UDP and no healthy UDP-capable fallback node is available", activeName, activeProto)
+		}
+		return nil, fmt.Errorf("active outbound %q (%s) does not support UDP", activeName, activeProto)
+	}
+
+	var lastErr error
+	for _, cand := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		pc, err := cand.DialPacket(ctx)
+		if err == nil {
+			return m.trackPacketConn(pc), nil
+		}
+		lastErr = err
 	}
 	return nil, lastErr
 }

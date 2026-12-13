@@ -153,3 +153,102 @@ func TestLatencyDynamicHostAndDefaultTarget(t *testing.T) {
 		t.Fatalf("custom request = %q, expected Host=example.org", rq)
 	}
 }
+
+type stubPacketConn struct {
+	owner  string
+	closed atomic.Bool
+}
+
+func (p *stubPacketConn) ReadFrom(_ []byte) (int, net.Addr, error) { return 0, nil, net.ErrClosed }
+func (p *stubPacketConn) WriteTo(b []byte, _ string) (int, error)  { return len(b), nil }
+func (p *stubPacketConn) Close() error {
+	p.closed.Store(true)
+	return nil
+}
+
+type stubPacketOutbound struct {
+	stubOutbound
+	dialPacketFn func(ctx context.Context) (PacketConn, error)
+}
+
+func (s *stubPacketOutbound) DialPacket(ctx context.Context) (PacketConn, error) {
+	return s.dialPacketFn(ctx)
+}
+
+func TestManagerDialPacket_ActiveAndAutoSelectFallback(t *testing.T) {
+	now := time.Now()
+	newHealthyNode := func(name string, score float64, lastConn **stubPacketConn) *managedNode {
+		n := &managedNode{
+			name: name,
+			outbound: &stubPacketOutbound{
+				stubOutbound: stubOutbound{name: name},
+				dialPacketFn: func(_ context.Context) (PacketConn, error) {
+					pc := &stubPacketConn{owner: name}
+					if lastConn != nil {
+						*lastConn = pc
+					}
+					return pc, nil
+				},
+			},
+			health: newNodeHealth(),
+		}
+		n.health.score = score
+		n.health.healthState = "healthy"
+		return n
+	}
+
+	tcpOnly := &managedNode{
+		name:     "vless-tcp-only",
+		outbound: &stubOutbound{name: "vless-tcp-only"},
+		health:   newNodeHealth(),
+	}
+	var hyLowConn, hyHighConn *stubPacketConn
+	hyLow := newHealthyNode("hy2-low", 72.0, &hyLowConn)
+	hyHigh := newHealthyNode("hy2-high", 94.0, &hyHighConn)
+	hyCooldown := newHealthyNode("hy2-cooldown", 99.0, nil)
+	hyCooldown.health.cooldownUntil = now.Add(time.Minute)
+	hyCooldown.health.healthState = "cooldown"
+
+	m := &Manager{
+		nodes:             []*managedNode{tcpOnly, hyLow, hyHigh, hyCooldown},
+		activeName:        "vless-tcp-only",
+		activeConns:       make(map[*trackedConn]struct{}),
+		activePacketConns: make(map[*trackedPacketConn]struct{}),
+	}
+
+	// 1. autoSelect disabled + TCP-only active node -> clear error
+	if _, err := m.DialPacket(context.Background()); err == nil || !strings.Contains(err.Error(), "does not support UDP") {
+		t.Fatalf("expected UDP unsupported error when autoSelect=false, got %v", err)
+	}
+
+	// 2. autoSelect enabled -> falls back to highest-score healthy UDP node (skips cooldown)
+	m.autoSelect.Enabled = true
+	pc, err := m.DialPacket(context.Background())
+	if err != nil {
+		t.Fatalf("DialPacket fallback failed: %v", err)
+	}
+	if hyHighConn == nil || hyHighConn.owner != "hy2-high" {
+		t.Fatalf("expected fallback to hy2-high, got low=%v high=%v", hyLowConn, hyHighConn)
+	}
+
+	// 3. Selecting another node resets active packet connections as well.
+	closed, err := m.SelectAndCount("hy2-low")
+	if err != nil {
+		t.Fatalf("SelectAndCount failed: %v", err)
+	}
+	if closed != 1 || !hyHighConn.closed.Load() {
+		t.Fatalf("expected active UDP session closed on switch, closed=%d, connClosed=%v", closed, hyHighConn.closed.Load())
+	}
+	_ = pc.Close()
+
+	// 4. Active UDP-capable node is used directly even when autoSelect=false.
+	m.autoSelect.Enabled = false
+	pc2, err := m.DialPacket(context.Background())
+	if err != nil {
+		t.Fatalf("DialPacket active UDP node failed: %v", err)
+	}
+	if hyLowConn == nil || hyLowConn.owner != "hy2-low" {
+		t.Fatalf("expected active node hy2-low, got %v", hyLowConn)
+	}
+	_ = pc2.Close()
+}
