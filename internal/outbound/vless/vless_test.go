@@ -3,6 +3,7 @@ package vless
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"io"
@@ -42,6 +43,38 @@ func TestParseURI_BPBStyle(t *testing.T) {
 	}
 	if cfg.MaxEarlyData != 2560 {
 		t.Errorf("MaxEarlyData = %d, want 2560", cfg.MaxEarlyData)
+	}
+	if cfg.Fingerprint != "chrome" {
+		t.Errorf("Fingerprint = %q, want default chrome", cfg.Fingerprint)
+	}
+}
+
+func TestParseURI_Fingerprint(t *testing.T) {
+	base := "vless://11111111-2222-3333-4444-555555555555@example.com:443?encryption=none&security=tls&type=ws"
+	cases := []struct {
+		query string
+		want  string
+	}{
+		{"", "chrome"},
+		{"&fp=chrome", "chrome"},
+		{"&fp=Firefox", "firefox"},
+		{"&fp=safari", "safari"},
+		{"&fp=ios", "ios"},
+		{"&fp=randomized", "randomized"},
+		{"&fp=none", "none"},
+		{"&fp=golang", "golang"},
+	}
+	for _, tc := range cases {
+		cfg, err := ParseURI(base + tc.query + "#fp-test")
+		if err != nil {
+			t.Fatalf("ParseURI(%q) failed: %v", tc.query, err)
+		}
+		if cfg.Fingerprint != tc.want {
+			t.Fatalf("ParseURI(%q) Fingerprint = %q, want %q", tc.query, cfg.Fingerprint, tc.want)
+		}
+	}
+	if _, err := ParseURI(base + "&fp=unsupported_browser#bad"); err == nil {
+		t.Fatalf("expected error for unsupported fp value")
 	}
 }
 
@@ -442,5 +475,207 @@ func TestDialTCPHedged_FallsBackToFastBackup(t *testing.T) {
 		_ = srvConn.Close()
 	case <-time.After(time.Second):
 		t.Fatalf("backup listener did not receive connection")
+	}
+}
+
+func TestVlessUTLS_WSALPNForcesHTTP11AndFingerprints(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+
+	var mu sync.Mutex
+	var lastClientProtos []string
+	var lastNegotiated string
+	var lastSNI string
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			mu.Lock()
+			lastNegotiated = r.TLS.NegotiatedProtocol
+			lastSNI = r.TLS.ServerName
+			mu.Unlock()
+		}
+		early, _ := base64.RawURLEncoding.DecodeString(r.Header.Get("Sec-WebSocket-Protocol"))
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+
+		var buf bytes.Buffer
+		buf.Write(early)
+		for buf.Len() < 23 {
+			_, msg, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			buf.Write(msg)
+		}
+		raw := buf.Bytes()
+		headerEnd := 23 + int(raw[22])
+		resp := append([]byte{0x00, 0x00}, raw[headerEnd:]...)
+		_ = ws.WriteMessage(websocket.BinaryMessage, resp)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	// Wrap server TLS config to capture the raw ClientHello ALPN list while offering h2 + http/1.1.
+	baseTLS := srv.TLS.Clone()
+	baseTLS.NextProtos = []string{"h2", "http/1.1"}
+	baseTLS.GetConfigForClient = func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+		mu.Lock()
+		lastClientProtos = append([]string(nil), chi.SupportedProtos...)
+		mu.Unlock()
+		return baseTLS, nil
+	}
+	srv.TLS = baseTLS
+
+	u, _ := url.Parse(srv.URL)
+	wsPath := url.QueryEscape("/vl/fp?ed=2560")
+
+	for _, fp := range []string{"chrome", "firefox", "safari", "ios", "randomized", "none", "golang"} {
+		t.Run("fp="+fp, func(t *testing.T) {
+			mu.Lock()
+			lastClientProtos = nil
+			lastNegotiated = ""
+			lastSNI = ""
+			mu.Unlock()
+
+			uri := "vless://11111111-2222-3333-4444-555555555555@" + u.Hostname() + ":" + u.Port() +
+				"?encryption=none&security=tls&type=ws&host=ws-fp.example.com&sni=ws-fp.example.com&allowInsecure=1&fp=" + fp + "&path=" + wsPath + "#fp"
+
+			ob, err := New(uri)
+			if err != nil {
+				t.Fatalf("New failed: %v", err)
+			}
+			conn, err := ob.DialContext(context.Background(), "tcp", "example.com:80")
+			if err != nil {
+				t.Fatalf("DialContext failed: %v", err)
+			}
+			defer conn.Close()
+
+			payload := []byte("UTLS-WS-" + fp)
+			if _, err := conn.Write(payload); err != nil {
+				t.Fatalf("Write failed: %v", err)
+			}
+			got := make([]byte, len(payload))
+			if _, err := io.ReadFull(conn, got); err != nil {
+				t.Fatalf("ReadFull failed: %v", err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("echo mismatch: got %q, want %q", got, payload)
+			}
+
+			mu.Lock()
+			protos := append([]string(nil), lastClientProtos...)
+			neg := lastNegotiated
+			sni := lastSNI
+			mu.Unlock()
+
+			if sni != "ws-fp.example.com" {
+				t.Fatalf("SNI = %q, want ws-fp.example.com", sni)
+			}
+			for _, p := range protos {
+				if p == "h2" {
+					t.Fatalf("fp=%s advertised forbidden h2 ALPN on WS+TLS: %v", fp, protos)
+				}
+			}
+			if neg == "h2" {
+				t.Fatalf("fp=%s negotiated forbidden h2 on WS+TLS", fp)
+			}
+		})
+	}
+}
+
+func TestVlessUTLS_TCPTLSAndNoneFallback(t *testing.T) {
+	// Borrow a self-signed cert from httptest.NewTLSServer for a raw TCP+TLS VLESS mock listener.
+	certSrv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer certSrv.Close()
+	cert := certSrv.TLS.Certificates[0]
+
+	var mu sync.Mutex
+	var lastSNI string
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			lastSNI = chi.ServerName
+			mu.Unlock()
+			return nil, nil
+		},
+	}
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
+	if err != nil {
+		t.Fatalf("tls.Listen failed: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				hdr := make([]byte, 23)
+				if _, err := io.ReadFull(conn, hdr); err != nil {
+					return
+				}
+				dlen := int(hdr[22])
+				domain := make([]byte, dlen)
+				if _, err := io.ReadFull(conn, domain); err != nil {
+					return
+				}
+				buf := make([]byte, 64)
+				n, err := conn.Read(buf)
+				if err != nil {
+					return
+				}
+				resp := append([]byte{0x00, 0x00}, buf[:n]...)
+				_, _ = conn.Write(resp)
+			}(c)
+		}
+	}()
+
+	host, port, _ := net.SplitHostPort(ln.Addr().String())
+	for _, fp := range []string{"chrome", "firefox", "none"} {
+		t.Run("tcp_fp="+fp, func(t *testing.T) {
+			mu.Lock()
+			lastSNI = ""
+			mu.Unlock()
+
+			uri := "vless://11111111-2222-3333-4444-555555555555@" + host + ":" + port +
+				"?encryption=none&security=tls&type=tcp&sni=tcp-fp.example.com&allowInsecure=1&fp=" + fp + "#tcp-fp"
+
+			ob, err := New(uri)
+			if err != nil {
+				t.Fatalf("New failed: %v", err)
+			}
+			conn, err := ob.DialContext(context.Background(), "tcp", "example.com:80")
+			if err != nil {
+				t.Fatalf("DialContext failed: %v", err)
+			}
+			defer conn.Close()
+
+			payload := []byte("UTLS-TCP-" + fp)
+			if _, err := conn.Write(payload); err != nil {
+				t.Fatalf("Write failed: %v", err)
+			}
+			got := make([]byte, len(payload))
+			if _, err := io.ReadFull(conn, got); err != nil {
+				t.Fatalf("ReadFull failed: %v", err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("echo mismatch: got %q, want %q", got, payload)
+			}
+
+			mu.Lock()
+			sni := lastSNI
+			mu.Unlock()
+			if sni != "tcp-fp.example.com" {
+				t.Fatalf("SNI = %q, want tcp-fp.example.com", sni)
+			}
+		})
 	}
 }

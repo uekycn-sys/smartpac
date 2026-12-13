@@ -24,6 +24,7 @@ type Config struct {
 	WSPath       string
 	MaxEarlyData int
 	ALPN         []string
+	Fingerprint  string // "chrome", "firefox", "safari", "ios", "randomized", "none", or "golang"
 	Insecure     bool
 	CFOptimize   string // "auto", "on", or "off"
 }
@@ -115,6 +116,16 @@ func ParseURI(rawURI string) (*Config, error) {
 		alpn = []string{"http/1.1"}
 	}
 
+	fp := strings.ToLower(strings.TrimSpace(q.Get("fp")))
+	if fp == "" {
+		fp = "chrome"
+	}
+	switch fp {
+	case "chrome", "firefox", "safari", "ios", "randomized", "none", "golang":
+	default:
+		return nil, fmt.Errorf("unsupported vless tls fingerprint %q (supported: chrome, firefox, safari, ios, randomized, none, golang)", fp)
+	}
+
 	insecureVal := strings.ToLower(strings.TrimSpace(q.Get("allowInsecure")))
 	if insecureVal == "" {
 		insecureVal = strings.ToLower(strings.TrimSpace(q.Get("insecure")))
@@ -148,6 +159,7 @@ func ParseURI(rawURI string) (*Config, error) {
 		WSPath:       wsPath,
 		MaxEarlyData: maxED,
 		ALPN:         alpn,
+		Fingerprint:  fp,
 		Insecure:     insecure,
 		CFOptimize:   cfOpt,
 	}, nil

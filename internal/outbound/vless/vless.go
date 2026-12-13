@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	utls "github.com/refraction-networking/utls"
 	"github.com/uekycn-sys/smartpac/internal/outbound"
 )
 
@@ -71,8 +72,9 @@ func getCFIPResolver() CFIPResolver {
 
 // Outbound implements VLESS v0 client transport (WebSocket + TLS + Early Data, and TCP).
 type Outbound struct {
-	cfg             *Config
-	tlsSessionCache tls.ClientSessionCache
+	cfg              *Config
+	tlsSessionCache  tls.ClientSessionCache
+	utlsSessionCache utls.ClientSessionCache
 
 	cfMu       sync.Mutex
 	cfChecked  bool
@@ -87,8 +89,9 @@ func New(rawURI string) (*Outbound, error) {
 		return nil, err
 	}
 	ob := &Outbound{
-		cfg:             cfg,
-		tlsSessionCache: tls.NewLRUClientSessionCache(64),
+		cfg:              cfg,
+		tlsSessionCache:  tls.NewLRUClientSessionCache(64),
+		utlsSessionCache: utls.NewLRUClientSessionCache(64),
 	}
 	if r := getCFIPResolver(); r != nil && cfg.Type == "ws" && cfg.Security == "tls" && cfg.CFOptimize == "auto" {
 		ob.cfChecking = true
@@ -383,17 +386,8 @@ func (o *Outbound) dialTCPWithOverride(ctx context.Context, reqHeader []byte, ov
 
 	conn := rawConn
 	if o.cfg.Security == "tls" {
-		var sessionCache tls.ClientSessionCache
-		if overrideIP == "" {
-			sessionCache = o.tlsSessionCache
-		}
-		tlsConn := tls.Client(rawConn, &tls.Config{
-			ServerName:         o.cfg.SNI,
-			InsecureSkipVerify: o.cfg.Insecure,
-			NextProtos:         o.cfg.ALPN,
-			ClientSessionCache: sessionCache,
-		})
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
+		tlsConn, err := o.wrapTLS(ctx, rawConn, overrideIP)
+		if err != nil {
 			_ = rawConn.Close()
 			o.reportDialResult(optIP, err)
 			return nil, fmt.Errorf("vless tls handshake %s: %w", o.cfg.SNI, err)
@@ -407,6 +401,92 @@ func (o *Outbound) dialTCPWithOverride(ctx context.Context, reqHeader []byte, ov
 		return nil, fmt.Errorf("vless write header: %w", err)
 	}
 	return &vlessStreamConn{Conn: conn}, nil
+}
+
+func resolveUTLSHelloID(fp string) (utls.ClientHelloID, bool) {
+	switch strings.ToLower(strings.TrimSpace(fp)) {
+	case "", "chrome":
+		return utls.HelloChrome_Auto, true
+	case "firefox":
+		return utls.HelloFirefox_Auto, true
+	case "safari":
+		return utls.HelloSafari_Auto, true
+	case "ios":
+		return utls.HelloIOS_Auto, true
+	case "randomized":
+		return utls.HelloRandomized, true
+	case "none", "golang":
+		return utls.ClientHelloID{}, false
+	default:
+		return utls.HelloChrome_Auto, true
+	}
+}
+
+func applySpecALPN(spec *utls.ClientHelloSpec, alpn []string) {
+	if len(alpn) == 0 {
+		return
+	}
+	protos := append([]string(nil), alpn...)
+	for _, ext := range spec.Extensions {
+		if alpnExt, ok := ext.(*utls.ALPNExtension); ok {
+			alpnExt.AlpnProtocols = protos
+			return
+		}
+	}
+	spec.Extensions = append(spec.Extensions, &utls.ALPNExtension{AlpnProtocols: protos})
+}
+
+func (o *Outbound) wrapTLS(ctx context.Context, rawConn net.Conn, overrideIP string) (net.Conn, error) {
+	helloID, useUTLS := resolveUTLSHelloID(o.cfg.Fingerprint)
+	if !useUTLS {
+		var sessionCache tls.ClientSessionCache
+		if overrideIP == "" {
+			sessionCache = o.tlsSessionCache
+		}
+		tlsConn := tls.Client(rawConn, &tls.Config{
+			ServerName:         o.cfg.SNI,
+			InsecureSkipVerify: o.cfg.Insecure,
+			NextProtos:         o.cfg.ALPN,
+			ClientSessionCache: sessionCache,
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			return nil, err
+		}
+		return tlsConn, nil
+	}
+
+	var uSessionCache utls.ClientSessionCache
+	if overrideIP == "" {
+		uSessionCache = o.utlsSessionCache
+	}
+	uCfg := &utls.Config{
+		ServerName:         o.cfg.SNI,
+		InsecureSkipVerify: o.cfg.Insecure,
+		NextProtos:         append([]string(nil), o.cfg.ALPN...),
+		ClientSessionCache: uSessionCache,
+	}
+
+	var uConn *utls.UConn
+	if spec, err := utls.UTLSIdToSpec(helloID); err == nil {
+		// Override preset ALPN (e.g. Chrome's default ["h2", "http/1.1"]) with cfg.ALPN
+		// so WebSocket over TLS never negotiates HTTP/2.
+		applySpecALPN(&spec, o.cfg.ALPN)
+		uConn = utls.UClient(rawConn, uCfg, utls.HelloCustom)
+		if err := uConn.ApplyPreset(&spec); err != nil {
+			return nil, err
+		}
+	} else {
+		fallbackID := helloID
+		if helloID == utls.HelloRandomized && o.cfg.Type == "ws" {
+			fallbackID = utls.HelloRandomizedNoALPN
+		}
+		uConn = utls.UClient(rawConn, uCfg, fallbackID)
+	}
+
+	if err := uConn.HandshakeContext(ctx); err != nil {
+		return nil, err
+	}
+	return uConn, nil
 }
 
 func (o *Outbound) dialWSWithOverride(ctx context.Context, reqHeader []byte, overrideIP string) (net.Conn, error) {
@@ -427,20 +507,6 @@ func (o *Outbound) dialWSWithOverride(ctx context.Context, reqHeader []byte, ove
 		}
 	}
 
-	var tlsCfg *tls.Config
-	if o.cfg.Security == "tls" {
-		var sessionCache tls.ClientSessionCache
-		if overrideIP == "" {
-			sessionCache = o.tlsSessionCache
-		}
-		tlsCfg = &tls.Config{
-			ServerName:         o.cfg.SNI,
-			InsecureSkipVerify: o.cfg.Insecure,
-			NextProtos:         o.cfg.ALPN,
-			ClientSessionCache: sessionCache,
-		}
-	}
-
 	dialWSWithReport := func(dCtx context.Context, earlyData []byte) (*websocket.Conn, error) {
 		var dialAddr, optIP, backupAddr, backupOptIP string
 		if overrideIP != "" {
@@ -450,22 +516,36 @@ func (o *Outbound) dialWSWithOverride(ctx context.Context, reqHeader []byte, ove
 			backupAddr, backupOptIP = o.resolveBackupDialAddr(optIP)
 		}
 		usedOptIP := optIP
+		dialRawTCP := func(ndCtx context.Context, network, _ string) (net.Conn, error) {
+			if overrideIP != "" {
+				d := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
+				return d.DialContext(ndCtx, network, dialAddr)
+			}
+			c, usedBackup, err := dialTCPHedged(ndCtx, dialAddr, backupAddr, tcpHedgeDelay)
+			if usedBackup {
+				usedOptIP = backupOptIP
+			}
+			return c, err
+		}
 		dialer := &websocket.Dialer{
-			NetDialContext: func(ndCtx context.Context, network, _ string) (net.Conn, error) {
-				if overrideIP != "" {
-					d := &net.Dialer{Timeout: defaultDialWait, KeepAlive: 30 * time.Second}
-					return d.DialContext(ndCtx, network, dialAddr)
-				}
-				c, usedBackup, err := dialTCPHedged(ndCtx, dialAddr, backupAddr, tcpHedgeDelay)
-				if usedBackup {
-					usedOptIP = backupOptIP
-				}
-				return c, err
-			},
-			TLSClientConfig:  tlsCfg,
+			NetDialContext:   dialRawTCP,
 			HandshakeTimeout: defaultDialWait,
 			ReadBufferSize:   32 * 1024,
 			WriteBufferSize:  32 * 1024,
+		}
+		if o.cfg.Security == "tls" {
+			dialer.NetDialTLSContext = func(ndCtx context.Context, network, addr string) (net.Conn, error) {
+				rawConn, err := dialRawTCP(ndCtx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				tlsConn, err := o.wrapTLS(ndCtx, rawConn, overrideIP)
+				if err != nil {
+					_ = rawConn.Close()
+					return nil, err
+				}
+				return tlsConn, nil
+			}
 		}
 		wsConn, err := dialWebSocket(dCtx, dialer, wsURL.String(), o.cfg.Host, earlyData)
 		o.reportDialResult(usedOptIP, err)
