@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -51,7 +52,7 @@ type StateSnapshot struct {
 // SettingsPayload exposes editable configuration fields for the Web Dashboard.
 type SettingsPayload struct {
 	ProxyListen                    string   `json:"proxyListen"`
-	PACListen                      string   `json:"pacListen"`
+	PACListen                      string   `json:"pacListen,omitempty"`
 	HTTPSListen                    string   `json:"httpsListen"`
 	AuthUsername                   string   `json:"authUsername"`
 	AuthPassword                   string   `json:"authPassword"`
@@ -136,15 +137,15 @@ type Service struct {
 
 // NewService constructs a Smart PAC Service.
 func NewService(cfg *config.Config, mgr *outbound.Manager) *Service {
-	upHost, upPort := config.SplitHostPortOrDefault(cfg.ProxyListen, "127.0.0.1", "1180")
-	lnHost, lnPort := config.SplitHostPortOrDefault(cfg.PACListen, "127.0.0.1", "1181")
+	listenAddr := cfg.EffectiveListen()
+	lnHost, lnPort := config.SplitHostPortOrDefault(listenAddr, "127.0.0.1", "1180")
 
 	s := &Service{
 		cfg:       cfg,
 		outbounds: mgr,
 		pacOpts: PACOptions{
-			UpstreamHost: upHost,
-			UpstreamPort: upPort,
+			UpstreamHost: lnHost,
+			UpstreamPort: lnPort,
 			ListenHost:   lnHost,
 			ListenPort:   lnPort,
 		},
@@ -161,7 +162,7 @@ func NewService(cfg *config.Config, mgr *outbound.Manager) *Service {
 		auth = &httpproxy.Auth{Username: cfg.AuthUsername, Password: cfg.AuthPassword}
 	}
 	s.proxyHandlr = httpproxy.NewHandler(s.DialRouting, auth)
-	s.mixedSrv = mixed.New(cfg.PACListen, s.DialRouting, cfg.AuthUsername, cfg.AuthPassword, s)
+	s.mixedSrv = mixed.New(listenAddr, s.DialRouting, cfg.AuthUsername, cfg.AuthPassword, s)
 	s.mixedSrv.SetPacketDialer(s.DialPacketRouting)
 	return s
 }
@@ -527,8 +528,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.validateLocalSecurity(w, r) {
+		return
+	}
+
 	switch r.URL.Path {
-	case "/1180.pac.txt", "/pac":
+	case "/proxy.pac.txt", "/1180.pac.txt", "/pac":
 		if r.Method != http.MethodGet {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
@@ -1518,10 +1523,14 @@ func (s *Service) GetStateSnapshot() StateSnapshot {
 	spMgr := s.sysProxyMgr
 	settingsPayload := s.buildSettingsPayloadLocked()
 	cfgPath := s.configPath
-	proxyListen := s.cfg.ProxyListen
-	pacListen := s.cfg.PACListen
+	listenAddr := s.cfg.EffectiveListen()
 	httpsListen := s.cfg.HTTPSListen
-	pacURL := "http://" + net.JoinHostPort(s.pacOpts.ListenHost, s.pacOpts.ListenPort) + "/1180.pac.txt"
+	pacHost := s.pacOpts.ListenHost
+	switch strings.TrimSpace(pacHost) {
+	case "", "0.0.0.0", "::", "[::]":
+		pacHost = "127.0.0.1"
+	}
+	pacURL := "http://" + net.JoinHostPort(pacHost, s.pacOpts.ListenPort) + "/proxy.pac.txt"
 	s.mu.Unlock()
 
 	var nodes []outbound.NodeInfo
@@ -1556,8 +1565,8 @@ func (s *Service) GetStateSnapshot() StateSnapshot {
 			PACUpdatedAt:  pacUpdatedAt,
 		},
 		Config: StateConfig{
-			Listen:     pacListen,
-			Upstream:   proxyListen,
+			Listen:     listenAddr,
+			Upstream:   listenAddr,
 			HTTPS:      httpsListen,
 			PACURL:     pacURL,
 			ConfigPath: cfgPath,
@@ -1587,8 +1596,8 @@ func (s *Service) buildSettingsPayloadLocked() *SettingsPayload {
 	customCIDRs := make([]string, len(cf.CustomCIDRs))
 	copy(customCIDRs, cf.CustomCIDRs)
 	return &SettingsPayload{
-		ProxyListen:                    s.cfg.ProxyListen,
-		PACListen:                      s.cfg.PACListen,
+		ProxyListen:                    s.cfg.EffectiveListen(),
+		PACListen:                      "",
 		HTTPSListen:                    s.cfg.HTTPSListen,
 		AuthUsername:                   s.cfg.AuthUsername,
 		AuthPassword:                   s.cfg.AuthPassword,
@@ -1625,11 +1634,11 @@ func (s *Service) handleAPISettings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if err := validateListenAddr("proxyListen", body.ProxyListen); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
+		proxyListen := strings.TrimSpace(body.ProxyListen)
+		if proxyListen == "" {
+			proxyListen = strings.TrimSpace(body.PACListen)
 		}
-		if err := validateListenAddr("pacListen", body.PACListen); err != nil {
+		if err := validateListenAddr("proxyListen", proxyListen); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
@@ -1654,14 +1663,13 @@ func (s *Service) handleAPISettings(w http.ResponseWriter, r *http.Request) {
 		}
 
 		s.mu.Lock()
-		restartRequired := strings.TrimSpace(body.ProxyListen) != s.cfg.ProxyListen ||
-			strings.TrimSpace(body.PACListen) != s.cfg.PACListen ||
+		restartRequired := proxyListen != s.cfg.EffectiveListen() ||
 			strings.TrimSpace(body.HTTPSListen) != s.cfg.HTTPSListen ||
 			body.AuthUsername != s.cfg.AuthUsername ||
 			body.AuthPassword != s.cfg.AuthPassword
 
-		s.cfg.ProxyListen = strings.TrimSpace(body.ProxyListen)
-		s.cfg.PACListen = strings.TrimSpace(body.PACListen)
+		s.cfg.ProxyListen = proxyListen
+		s.cfg.PACListen = ""
 		s.cfg.HTTPSListen = strings.TrimSpace(body.HTTPSListen)
 		s.cfg.AuthUsername = body.AuthUsername
 		s.cfg.AuthPassword = body.AuthPassword
@@ -1853,4 +1861,129 @@ func writeJSON(w http.ResponseWriter, statusCode int, payload any) {
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// validateLocalSecurity enforces DNS Rebinding protection for all local dashboard/API/PAC requests
+// and CSRF protection for state-changing /api/* requests.
+func (s *Service) validateLocalSecurity(w http.ResponseWriter, r *http.Request) bool {
+	reqHost := strings.TrimSpace(r.Host)
+	if !s.isAllowedLocalHost(reqHost) {
+		http.Error(w, "Forbidden: invalid Host header", http.StatusForbidden)
+		return false
+	}
+
+	if strings.HasPrefix(r.URL.Path, "/api/") && isStateChangingMethod(r.Method) {
+		if strings.TrimSpace(r.Header.Get("X-SmartPAC-Request")) != "1" {
+			http.Error(w, "Forbidden: missing X-SmartPAC-Request header", http.StatusForbidden)
+			return false
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if !isSameOriginHeader(origin, reqHost) {
+				http.Error(w, "Forbidden: cross-origin request rejected", http.StatusForbidden)
+				return false
+			}
+		}
+		if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
+			if !isSameOriginHeader(referer, reqHost) {
+				http.Error(w, "Forbidden: cross-origin referer rejected", http.StatusForbidden)
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isStateChangingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) isAllowedLocalHost(hostHeader string) bool {
+	hostname := extractBareHostname(hostHeader)
+	if hostname == "" {
+		return false
+	}
+	switch hostname {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	}
+
+	s.mu.Lock()
+	var listenAddr string
+	if s.cfg != nil {
+		listenAddr = s.cfg.EffectiveListen()
+	}
+	s.mu.Unlock()
+
+	bindHost := extractBareHostname(listenAddr)
+	if bindHost != "" && bindHost != "0.0.0.0" && bindHost != "::" && bindHost != "*" {
+		if strings.EqualFold(hostname, bindHost) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractBareHostname(hostport string) string {
+	raw := strings.TrimSpace(hostport)
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "[") {
+		if h, _, err := net.SplitHostPort(raw); err == nil {
+			return strings.ToLower(strings.Trim(h, "[]"))
+		}
+		if strings.HasSuffix(raw, "]") {
+			return strings.ToLower(strings.Trim(raw, "[]"))
+		}
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		return strings.ToLower(strings.TrimRight(h, "."))
+	}
+	if strings.Contains(raw, ":") {
+		// Bare IPv6 literal without brackets or malformed host:port
+		if ip := net.ParseIP(raw); ip != nil {
+			return strings.ToLower(raw)
+		}
+		return ""
+	}
+	return strings.ToLower(strings.TrimRight(raw, "."))
+}
+
+func isSameOriginHeader(headerVal, reqHost string) bool {
+	if strings.EqualFold(headerVal, "null") {
+		return false
+	}
+	u, err := url.Parse(headerVal)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	return strings.EqualFold(canonicalHostPort(u.Host, scheme), canonicalHostPort(reqHost, scheme))
+}
+
+func canonicalHostPort(hostport, scheme string) string {
+	raw := strings.TrimSpace(hostport)
+	if raw == "" {
+		return ""
+	}
+	defaultPort := "80"
+	if scheme == "https" {
+		defaultPort = "443"
+	}
+	h, p, err := net.SplitHostPort(raw)
+	if err != nil {
+		h = strings.Trim(raw, "[]")
+		p = defaultPort
+	}
+	h = strings.ToLower(strings.TrimRight(h, "."))
+	return net.JoinHostPort(h, p)
 }

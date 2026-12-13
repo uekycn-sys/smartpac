@@ -608,7 +608,7 @@
           <div class="panel-sub" id="pacUpdatedSub">PAC 状态加载中...</div>
         </div>
         <div class="row-actions">
-          <a class="btn btn-sm" href="/1180.pac.txt" target="_blank">查看 1180.pac.txt</a>
+          <a class="btn btn-sm" href="/proxy.pac.txt" target="_blank">查看 proxy.pac.txt</a>
           <button class="btn btn-sm" id="recheckSlowBtn">复检慢速直连</button>
           <button class="btn btn-sm btn-primary" id="rebuildPacBtn">重新编译 PAC</button>
         </div>
@@ -762,12 +762,8 @@
       </div>
       <div class="settings-grid">
         <div class="field">
-          <label for="cfgProxyListen">本地混合代理端口 (SOCKS5 / HTTP / CONNECT)</label>
+          <label for="cfgProxyListen">本地统一监听端口 (SOCKS5 / HTTP / SmartPAC / 控制台)</label>
           <input type="text" id="cfgProxyListen" placeholder="127.0.0.1:1180">
-        </div>
-        <div class="field">
-          <label for="cfgPacListen">PAC 与控制台端口</label>
-          <input type="text" id="cfgPacListen" placeholder="127.0.0.1:1181">
         </div>
         <div class="field">
           <label for="cfgHttpsListen">HTTPS TLS 代理端口 (留空关闭)</label>
@@ -834,7 +830,10 @@ function fmtTime(v) {
 async function api(url, body) {
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-SmartPAC-Request': '1'
+    },
     body: JSON.stringify(body || {})
   });
   const data = await res.json();
@@ -1274,7 +1273,6 @@ function populateSettingsForm(force = false) {
   document.getElementById('cfgAutoSelectFailoverMs').value = s.autoSelectFailoverTimeoutMs || 3500;
 
   document.getElementById('cfgProxyListen').value = s.proxyListen || '';
-  document.getElementById('cfgPacListen').value = s.pacListen || '';
   document.getElementById('cfgHttpsListen').value = s.httpsListen || '';
   document.getElementById('cfgAuthUsername').value = s.authUsername || '';
   document.getElementById('cfgAuthPassword').value = s.authPassword || '';
@@ -1293,7 +1291,6 @@ async function saveSettings() {
 
   const payload = {
     proxyListen: document.getElementById('cfgProxyListen').value.trim(),
-    pacListen: document.getElementById('cfgPacListen').value.trim(),
     httpsListen: document.getElementById('cfgHttpsListen').value.trim(),
     authUsername: document.getElementById('cfgAuthUsername').value,
     authPassword: document.getElementById('cfgAuthPassword').value,
@@ -1328,7 +1325,7 @@ async function refresh(forceSettings = false) {
 
     const httpsInfo = currentState.config.https ? (' · HTTPS ' + currentState.config.https) : '';
     document.getElementById('meta').textContent =
-      '代理 ' + currentState.config.upstream + ' · PAC ' + currentState.config.listen + httpsInfo;
+      '监听 ' + currentState.config.listen + httpsInfo;
 
     renderSystemToggles();
     renderNodes();

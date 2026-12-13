@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,16 @@ import (
 	"github.com/uekycn-sys/smartpac/internal/outbound"
 	_ "github.com/uekycn-sys/smartpac/internal/outbound/direct"
 )
+
+func newLocalReq(method, target string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(method, target, body)
+	req.Host = "127.0.0.1:1180"
+	if method == http.MethodPost || method == http.MethodPut || method == http.MethodDelete {
+		req.Header.Set("X-SmartPAC-Request", "1")
+		req.Header.Set("Origin", "http://127.0.0.1:1180")
+	}
+	return req
+}
 
 func TestClassifyHost(t *testing.T) {
 	cases := []struct {
@@ -121,30 +132,29 @@ func TestEvaluateRoute(t *testing.T) {
 func TestBuildPACContentAndServiceAPI(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Default()
-	cfg.PACFile = filepath.Join(dir, "1180.pac.txt")
+	cfg.PACFile = filepath.Join(dir, "proxy.pac.txt")
 	cfg.DataFile = filepath.Join(dir, ".smart-pac-data.json")
 	cfg.ProxyListen = "127.0.0.1:1180"
-	cfg.PACListen = "127.0.0.1:1181"
 
 	svc := NewService(cfg, nil)
 	defer svc.Close()
 
 	// Lock exact hosts across TLDs via HTTP API
-	req := httptest.NewRequest(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"www.baidu.com","route":"DIRECT","locked":true}`))
+	req := newLocalReq(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"www.baidu.com","route":"DIRECT","locked":true}`))
 	rec := httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/lock status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"oauth2.googleapis.com","route":"PROXY","locked":true}`))
+	req = newLocalReq(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"oauth2.googleapis.com","route":"PROXY","locked":true}`))
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/lock exact subdomain status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"api.telegram.org","route":"PROXY","locked":true}`))
+	req = newLocalReq(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"api.telegram.org","route":"PROXY","locked":true}`))
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -152,46 +162,48 @@ func TestBuildPACContentAndServiceAPI(t *testing.T) {
 	}
 
 	// Rebuild PAC via HTTP API
-	req = httptest.NewRequest(http.MethodPost, "/api/rebuild", strings.NewReader(`{}`))
+	req = newLocalReq(http.MethodPost, "/api/rebuild", strings.NewReader(`{}`))
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/rebuild status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 
-	// Fetch PAC (lightweight fail-open script without learned DIRECT_COM/PROXY_COM tables)
-	req = httptest.NewRequest(http.MethodGet, "/1180.pac.txt", nil)
-	rec = httptest.NewRecorder()
-	svc.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /1180.pac.txt status = %d", rec.Code)
-	}
-	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
-		t.Errorf("GET /1180.pac.txt Content-Type = %q, want text/plain", ct)
-	}
-	if cd := rec.Header().Get("Content-Disposition"); cd != "inline" {
-		t.Errorf("GET /1180.pac.txt Content-Disposition = %q, want inline", cd)
-	}
-	pacBody := rec.Body.String()
-	for _, needle := range []string{
-		`var SMART_PROXY = "PROXY 127.0.0.1:1181; SOCKS5 127.0.0.1:1181; DIRECT";`,
-		`var SUBDOMAIN_DIRECT =`,
-		`var SEED_DIRECT_COM =`,
-		`"apple.com": 1`,
-		`function FindProxyForURL(url, host)`,
-	} {
-		if !strings.Contains(pacBody, needle) {
-			t.Errorf("PAC missing %q", needle)
+	// Fetch PAC from canonical /proxy.pac.txt and legacy aliases /1180.pac.txt & /pac
+	for _, pacPath := range []string{"/proxy.pac.txt", "/1180.pac.txt", "/pac"} {
+		req = newLocalReq(http.MethodGet, pacPath, nil)
+		rec = httptest.NewRecorder()
+		svc.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d", pacPath, rec.Code)
 		}
-	}
-	for _, forbidden := range []string{`var DIRECT_COM =`, `var PROXY_COM =`, `"baidu.com": 1`} {
-		if strings.Contains(pacBody, forbidden) {
-			t.Errorf("minimal fail-open PAC should not contain %q", forbidden)
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+			t.Errorf("GET %s Content-Type = %q, want text/plain", pacPath, ct)
+		}
+		if cd := rec.Header().Get("Content-Disposition"); cd != "inline" {
+			t.Errorf("GET %s Content-Disposition = %q, want inline", pacPath, cd)
+		}
+		pacBody := rec.Body.String()
+		for _, needle := range []string{
+			`var SMART_PROXY = "PROXY 127.0.0.1:1180; SOCKS5 127.0.0.1:1180; DIRECT";`,
+			`var SUBDOMAIN_DIRECT =`,
+			`var SEED_DIRECT_COM =`,
+			`"apple.com": 1`,
+			`function FindProxyForURL(url, host)`,
+		} {
+			if !strings.Contains(pacBody, needle) {
+				t.Errorf("GET %s PAC missing %q", pacPath, needle)
+			}
+		}
+		for _, forbidden := range []string{`var DIRECT_COM =`, `var PROXY_COM =`, `"baidu.com": 1`} {
+			if strings.Contains(pacBody, forbidden) {
+				t.Errorf("GET %s minimal fail-open PAC should not contain %q", pacPath, forbidden)
+			}
 		}
 	}
 
 	// Fetch state
-	req = httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req = newLocalReq(http.MethodGet, "/api/state", nil)
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -204,9 +216,12 @@ func TestBuildPACContentAndServiceAPI(t *testing.T) {
 	if snap.Summary.DirectCount != 1 || snap.Summary.ProxyCount != 2 {
 		t.Errorf("Summary = %+v, want DirectCount=1 ProxyCount=2", snap.Summary)
 	}
+	if snap.Config.PACURL != "http://127.0.0.1:1180/proxy.pac.txt" {
+		t.Errorf("Config.PACURL = %q, want http://127.0.0.1:1180/proxy.pac.txt", snap.Config.PACURL)
+	}
 
 	// SeedDirectCom cannot be overridden via /api/lock
-	req = httptest.NewRequest(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"apple.com","route":"PROXY","locked":true}`))
+	req = newLocalReq(http.MethodPost, "/api/lock", strings.NewReader(`{"domain":"apple.com","route":"PROXY","locked":true}`))
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
@@ -239,7 +254,7 @@ func TestServiceCFIPAndOutboundSwitchAPI(t *testing.T) {
 	defer svc.Close()
 
 	// Switch outbound via API
-	req := httptest.NewRequest(http.MethodPost, "/api/outbounds/select", strings.NewReader(`{"name":"DIRECT-2"}`))
+	req := newLocalReq(http.MethodPost, "/api/outbounds/select", strings.NewReader(`{"name":"DIRECT-2"}`))
 	rec := httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -247,7 +262,7 @@ func TestServiceCFIPAndOutboundSwitchAPI(t *testing.T) {
 	}
 
 	// Select CF IP manually via API
-	req = httptest.NewRequest(http.MethodPost, "/api/cfip/select", strings.NewReader(`{"ip":"104.16.132.229"}`))
+	req = newLocalReq(http.MethodPost, "/api/cfip/select", strings.NewReader(`{"ip":"104.16.132.229"}`))
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -258,7 +273,7 @@ func TestServiceCFIPAndOutboundSwitchAPI(t *testing.T) {
 	}
 
 	// Verify GET /api/state includes CFIP snapshot
-	req = httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req = newLocalReq(http.MethodGet, "/api/state", nil)
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -476,7 +491,7 @@ func TestServiceRecheckSlowAndPendingScan(t *testing.T) {
 	svc.store.Domains = seedDomains()
 	svc.mu.Unlock()
 
-	req := httptest.NewRequest(http.MethodPost, "/api/recheck-slow", strings.NewReader(`{}`))
+	req := newLocalReq(http.MethodPost, "/api/recheck-slow", strings.NewReader(`{}`))
 	rec := httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -706,7 +721,7 @@ func TestSettingsAndMultiAddAPI(t *testing.T) {
 	defer svc.Close()
 
 	// Multi-line outbound add
-	req := httptest.NewRequest(http.MethodPost, "/api/outbounds/add", strings.NewReader(`{"uri":"direct://local#N1\ndirect://local#N2"}`))
+	req := newLocalReq(http.MethodPost, "/api/outbounds/add", strings.NewReader(`{"uri":"direct://local#N1\ndirect://local#N2"}`))
 	rec := httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -726,7 +741,6 @@ func TestSettingsAndMultiAddAPI(t *testing.T) {
 	// Update settings via POST /api/settings
 	body := `{
 		"proxyListen": "127.0.0.1:1180",
-		"pacListen": "127.0.0.1:1181",
 		"httpsListen": "",
 		"directTimeoutMs": 2500,
 		"proxyTimeoutMs": 3500,
@@ -738,7 +752,7 @@ func TestSettingsAndMultiAddAPI(t *testing.T) {
 		"cfTestHost": "cf.test.example",
 		"cfCustomCIDRs": ["104.18.0.0/20"]
 	}`
-	req = httptest.NewRequest(http.MethodPost, "/api/settings", strings.NewReader(body))
+	req = newLocalReq(http.MethodPost, "/api/settings", strings.NewReader(body))
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -761,7 +775,7 @@ func TestSettingsAndMultiAddAPI(t *testing.T) {
 	}
 
 	// Verify GET /api/settings
-	req = httptest.NewRequest(http.MethodGet, "/api/settings", nil)
+	req = newLocalReq(http.MethodGet, "/api/settings", nil)
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -769,7 +783,7 @@ func TestSettingsAndMultiAddAPI(t *testing.T) {
 	}
 
 	// Verify POST /api/outbounds/auto-select persists and toggles manager state
-	req = httptest.NewRequest(http.MethodPost, "/api/outbounds/auto-select", strings.NewReader(`{"enabled":false}`))
+	req = newLocalReq(http.MethodPost, "/api/outbounds/auto-select", strings.NewReader(`{"enabled":false}`))
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -787,7 +801,7 @@ func TestSettingsAndMultiAddAPI(t *testing.T) {
 	}
 
 	// Verify POST /api/outbounds/probe-all
-	req = httptest.NewRequest(http.MethodPost, "/api/outbounds/probe-all", strings.NewReader(`{}`))
+	req = newLocalReq(http.MethodPost, "/api/outbounds/probe-all", strings.NewReader(`{}`))
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -795,10 +809,145 @@ func TestSettingsAndMultiAddAPI(t *testing.T) {
 	}
 
 	// Verify GET /api/state includes autoSelect
-	req = httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req = newLocalReq(http.MethodGet, "/api/state", nil)
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"autoSelect"`) {
 		t.Fatalf("GET /api/state missing autoSelect: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLocalSecurityDNSRebindingCSRFAndProxyBypass(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.ProxyListen = "192.168.10.20:1180"
+	cfg.PACFile = filepath.Join(dir, "proxy.pac.txt")
+	cfg.DataFile = filepath.Join(dir, ".smart-pac-data.json")
+
+	svc := NewService(cfg, nil)
+	defer svc.Close()
+
+	// 1. DNS Rebinding protection rejects non-local Host headers
+	for _, path := range []string{"/", "/proxy.pac.txt", "/api/state"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = "rebind.evil.com:1180"
+		rec := httptest.NewRecorder()
+		svc.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("DNS rebinding GET %s status = %d, want 403", path, rec.Code)
+		}
+	}
+
+	// 2. Valid local hosts (loopback + explicit configured bind host) are allowed on GET
+	for _, host := range []string{"127.0.0.1:1180", "localhost:1180", "[::1]:1180", "192.168.10.20:1180"} {
+		for _, path := range []string{"/", "/proxy.pac.txt", "/api/state"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Host = host
+			rec := httptest.NewRecorder()
+			svc.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s with Host=%q status = %d, want 200", path, host, rec.Code)
+			}
+		}
+	}
+
+	// 3. CSRF protection on state-changing /api/* requests
+	// Missing X-SmartPAC-Request header -> 403
+	req := httptest.NewRequest(http.MethodPost, "/api/rebuild", strings.NewReader(`{}`))
+	req.Host = "127.0.0.1:1180"
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST without X-SmartPAC-Request status = %d, want 403", rec.Code)
+	}
+
+	// Cross-origin Origin header -> 403
+	for _, badOrigin := range []string{"https://evil.com", "null", "http://127.0.0.1:9999"} {
+		req = httptest.NewRequest(http.MethodPost, "/api/rebuild", strings.NewReader(`{}`))
+		req.Host = "127.0.0.1:1180"
+		req.Header.Set("X-SmartPAC-Request", "1")
+		req.Header.Set("Origin", badOrigin)
+		rec = httptest.NewRecorder()
+		svc.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("POST with Origin=%q status = %d, want 403", badOrigin, rec.Code)
+		}
+	}
+
+	// Cross-origin Referer header -> 403
+	req = httptest.NewRequest(http.MethodPost, "/api/rebuild", strings.NewReader(`{}`))
+	req.Host = "127.0.0.1:1180"
+	req.Header.Set("X-SmartPAC-Request", "1")
+	req.Header.Set("Referer", "https://evil.com/attack.html")
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST with cross-origin Referer status = %d, want 403", rec.Code)
+	}
+
+	// Same-origin Origin + Referer + X-SmartPAC-Request -> 200
+	req = httptest.NewRequest(http.MethodPost, "/api/rebuild", strings.NewReader(`{}`))
+	req.Host = "127.0.0.1:1180"
+	req.Header.Set("X-SmartPAC-Request", "1")
+	req.Header.Set("Origin", "http://127.0.0.1:1180")
+	req.Header.Set("Referer", "http://127.0.0.1:1180/")
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid same-origin POST status = %d, want 200, body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Normal HTTP proxy requests (absolute URL) bypass local security checks
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("proxied-ok"))
+	}))
+	defer upstream.Close()
+
+	proxyReq := httptest.NewRequest(http.MethodGet, upstream.URL+"/hello", nil)
+	proxyReq.Host = "external-target.example.com"
+	proxyRec := httptest.NewRecorder()
+	svc.ServeHTTP(proxyRec, proxyReq)
+	if proxyRec.Code != http.StatusOK || proxyRec.Body.String() != "proxied-ok" {
+		t.Fatalf("HTTP proxy request should bypass local Host check: code=%d body=%q", proxyRec.Code, proxyRec.Body.String())
+	}
+
+	// 5. CONNECT proxy requests bypass local security checks (reaches proxy handler rather than 403)
+	connectReq := httptest.NewRequest(http.MethodConnect, "http://127.0.0.1:1", nil)
+	connectReq.Host = "external-target.example.com:443"
+	connectRec := httptest.NewRecorder()
+	svc.ServeHTTP(connectRec, connectReq)
+	if connectRec.Code == http.StatusForbidden {
+		t.Fatalf("CONNECT proxy request should not be rejected with 403")
+	}
+}
+
+func TestAtomicWriteFileOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "nested", "proxy.pac.txt")
+
+	if err := AtomicWriteFile(target, []byte("first-version")); err != nil {
+		t.Fatalf("first AtomicWriteFile failed: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "first-version" {
+		t.Fatalf("first read = (%q, %v), want first-version", string(got), err)
+	}
+
+	if err := AtomicWriteFile(target, []byte("second-version-longer")); err != nil {
+		t.Fatalf("overwrite AtomicWriteFile failed: %v", err)
+	}
+	got, err = os.ReadFile(target)
+	if err != nil || string(got) != "second-version-longer" {
+		t.Fatalf("second read = (%q, %v), want second-version-longer", string(got), err)
+	}
+
+	entries, err := os.ReadDir(filepath.Dir(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("unexpected leftover temp file: %s", e.Name())
+		}
 	}
 }
