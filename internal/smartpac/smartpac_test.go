@@ -286,6 +286,17 @@ func TestServiceCFIPAndOutboundSwitchAPI(t *testing.T) {
 	if snap.CFIP == nil || snap.CFIP.CurrentIP != "104.16.132.229" {
 		t.Fatalf("StateSnapshot.CFIP = %+v", snap.CFIP)
 	}
+
+	// Select IPv6 CF IP manually via API
+	req = newLocalReq(http.MethodPost, "/api/cfip/select", strings.NewReader(`{"ip":"2606:4700:10::1"}`))
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/cfip/select IPv6 status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if cfMgr.CurrentIP() != "2606:4700:10::1" {
+		t.Fatalf("cfMgr.CurrentIP() = %q, want 2606:4700:10::1", cfMgr.CurrentIP())
+	}
 }
 
 func TestRunDualChannelProbeStabilityAndRootCheck(t *testing.T) {
@@ -746,6 +757,7 @@ func TestSettingsAndMultiAddAPI(t *testing.T) {
 		"proxyTimeoutMs": 3500,
 		"directSlowThresholdMs": 700,
 		"cfEnabled": true,
+		"cfIPv6Enabled": false,
 		"cfSampleCount": 120,
 		"cfTopCount": 12,
 		"cfRefreshIntervalMinutes": 30,
@@ -767,7 +779,7 @@ func TestSettingsAndMultiAddAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.DirectTimeoutMs != 2500 || reloaded.CFOptimize.SampleCount != 120 || reloaded.CFOptimize.TestHost != "cf.test.example" {
+	if reloaded.DirectTimeoutMs != 2500 || reloaded.CFOptimize.SampleCount != 120 || reloaded.CFOptimize.TestHost != "cf.test.example" || reloaded.CFIPv6Enabled() {
 		t.Fatalf("persisted config mismatch: %+v", reloaded)
 	}
 	if snap := cfMgr.Snapshot(); snap.TestHost != "cf.test.example" {

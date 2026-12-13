@@ -831,3 +831,329 @@ func TestPickBestAutoIPPrefersVerifiedAvailableOverUnknown(t *testing.T) {
 		t.Fatalf("pickBestAutoIPWithStickiness(unstable) = (%q, unhealthy=%v), want (103.31.4.121, true)", ip, unhealthy)
 	}
 }
+
+func TestIPv6CIDRMatchingRandomAndPrefixDiversity(t *testing.T) {
+	cfV6 := []string{
+		"2606:4700::6810:84e5",
+		"[2606:4700:10::ac43:1]",
+		"2a06:98c0:3600::103",
+		"2803:f800:50::1",
+		"2400:cb00:2048:1::1",
+	}
+	for _, s := range cfV6 {
+		if !IsCloudflareIPString(s) {
+			t.Errorf("IsCloudflareIPString(%q) = false, want true", s)
+		}
+	}
+
+	nonCFV6 := []string{"2001:4860:4860::8888", "::1", "fe80::1", "2400:3200::1"}
+	for _, s := range nonCFV6 {
+		if IsCloudflareIPString(s) {
+			t.Errorf("IsCloudflareIPString(%q) = true, want false", s)
+		}
+	}
+
+	m := NewManager(Options{
+		Enabled:     true,
+		IPv6Enabled: true,
+		CacheFile:   filepath.Join(t.TempDir(), "cf.json"),
+	})
+	if cidr := m.MatchCIDR("2606:4700:10::1"); cidr != "2606:4700::/32" {
+		t.Fatalf("MatchCIDR(v6) = %q, want 2606:4700::/32", cidr)
+	}
+	if cidr := m.MatchCIDR("2400:cb00:2048::1"); cidr != "2400:cb00::/32" {
+		t.Fatalf("MatchCIDR(v6 legacy) = %q, want 2400:cb00::/32", cidr)
+	}
+
+	// Verify randomUsableIP for IPv6 stays within CIDR and avoids Cloudflare DNS /48.
+	_, netV6, err := net.ParseCIDR("2606:4700::/32")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 64; i++ {
+		raw := randomUsableIP(netV6)
+		ip := net.ParseIP(raw)
+		if ip == nil || ip.To4() != nil || !netV6.Contains(ip) {
+			t.Fatalf("randomUsableIP(v6) generated invalid IP %q", raw)
+		}
+		if cfDNSv6Prefix.Contains(ip) {
+			t.Fatalf("randomUsableIP(v6) generated DNS prefix IP %q", raw)
+		}
+	}
+
+	// Verify /48 prefix diversity in selectDiverseResults.
+	sorted := []IPResult{
+		{IP: "2606:4700:0010::1", IPVersion: 6, CIDR: "2606:4700::/32", Colo: "NRT", Score: 100},
+		{IP: "2606:4700:0010::2", IPVersion: 6, CIDR: "2606:4700::/32", Colo: "NRT", Score: 105},
+		{IP: "2606:4700:0020::1", IPVersion: 6, CIDR: "2606:4700::/32", Colo: "NRT", Score: 110},
+		{IP: "2a06:98c0:0030::1", IPVersion: 6, CIDR: "2a06:98c0::/29", Colo: "SIN", Score: 115},
+	}
+	selected := selectDiverseResults(sorted, 3, 2)
+	if len(selected) != 3 {
+		t.Fatalf("selected len = %d, want 3", len(selected))
+	}
+	prefixes := make(map[string]bool)
+	for _, r := range selected {
+		prefixes[prefixKey(r.IP)] = true
+	}
+	if len(prefixes) != 3 {
+		t.Fatalf("expected 3 distinct /48 prefixes, got %d (%+v)", len(prefixes), selected)
+	}
+}
+
+func TestDualStackSelectIPAndCachePersistence(t *testing.T) {
+	cacheFile := filepath.Join(t.TempDir(), ".cf-optimal-ips.json")
+	m := NewManager(Options{
+		Enabled:     true,
+		IPv6Enabled: true,
+		CacheFile:   cacheFile,
+		TestHost:    "speed.cloudflare.com",
+	})
+
+	if err := m.SelectIP("[2606:4700:10::ac43:1]"); err != nil {
+		t.Fatalf("SelectIP(v6) failed: %v", err)
+	}
+	if got := m.CurrentIP(); got != "2606:4700:10::ac43:1" {
+		t.Fatalf("CurrentIP = %q, want 2606:4700:10::ac43:1", got)
+	}
+	if err := m.SelectIP("not-an-ip"); err == nil {
+		t.Fatalf("expected error for invalid IP")
+	}
+
+	now := time.Now().UTC()
+	m.mu.Lock()
+	m.candidates = []IPResult{
+		{IP: "2606:4700:10::ac43:1", IPVersion: 6, Colo: "NRT", LatencyMs: 45, Score: 120},
+		{IP: "104.16.1.1", IPVersion: 4, Colo: "SIN", LatencyMs: 55, Score: 140},
+	}
+	m.updatePoolLocked(m.candidates, map[string]bool{"2606:4700:10::ac43:1": true, "104.16.1.1": true}, now, false)
+	_ = m.saveCacheLocked()
+	m.mu.Unlock()
+
+	reloaded := NewManager(Options{
+		Enabled:     true,
+		IPv6Enabled: true,
+		CacheFile:   cacheFile,
+		TestHost:    "speed.cloudflare.com",
+	})
+	if reloaded.CurrentIP() != "2606:4700:10::ac43:1" {
+		t.Fatalf("reloaded CurrentIP = %q, want 2606:4700:10::ac43:1", reloaded.CurrentIP())
+	}
+	snap := reloaded.Snapshot()
+	if snap.PoolSize != 2 || len(snap.Candidates) != 2 || snap.Candidates[0].IPVersion != 6 {
+		t.Fatalf("unexpected reloaded dual-stack snapshot: %+v", snap)
+	}
+}
+
+func TestIPv6ConnectivityFallbackAndMixedSampling(t *testing.T) {
+	m := NewManager(Options{
+		Enabled:     true,
+		IPv6Enabled: true,
+		SampleCount: 80,
+		CacheFile:   filepath.Join(t.TempDir(), "cf.json"),
+	})
+	m.mu.Lock()
+	m.pool["2606:4700:10::1"] = &PoolEntry{IP: "2606:4700:10::1", IPVersion: 6, Score: 100}
+	m.pool["104.16.10.1"] = &PoolEntry{IP: "104.16.10.1", IPVersion: 4, Score: 110}
+	m.mu.Unlock()
+
+	// 1. No IPv6 connectivity -> automatically falls back to IPv4 only.
+	m.ipv6ProbeFn = func(context.Context) bool { return false }
+	samplesV4Only, _ := m.sampleCandidateIPs(false)
+	if len(samplesV4Only) != 80 {
+		t.Fatalf("v4-only sample len = %d, want 80", len(samplesV4Only))
+	}
+	for _, s := range samplesV4Only {
+		if ipVersionString(s) != 4 {
+			t.Fatalf("expected IPv4-only fallback when IPv6 unavailable, got %q", s)
+		}
+	}
+
+	// 2. IPv6 connectivity available -> mixed IPv4 + IPv6 sampling.
+	m.mu.Lock()
+	m.ipv6CheckedAt = time.Time{}
+	m.mu.Unlock()
+	m.ipv6ProbeFn = func(context.Context) bool { return true }
+	samplesDual, _ := m.sampleCandidateIPs(false)
+	v4Count, v6Count := 0, 0
+	for _, s := range samplesDual {
+		switch ipVersionString(s) {
+		case 4:
+			v4Count++
+		case 6:
+			v6Count++
+		default:
+			t.Fatalf("invalid sampled IP %q", s)
+		}
+	}
+	if v4Count == 0 || v6Count == 0 {
+		t.Fatalf("expected mixed IPv4+IPv6 sampling when IPv6 available, got v4=%d v6=%d", v4Count, v6Count)
+	}
+}
+
+func TestGeminiTTLReuseAndForceRefresh(t *testing.T) {
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edgeSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("fl=1f1\ncolo=NRT\n"))
+	}))
+	edgeSrv.Listener = ln
+	edgeSrv.StartTLS()
+	defer edgeSrv.Close()
+	_, edgePort, _ := net.SplitHostPort(ln.Addr().String())
+
+	googleSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer googleSrv.Close()
+	googleU, _ := url.Parse(googleSrv.URL)
+
+	cidrs := []string{"127.0.0.1/32", "127.0.0.2/32"}
+	m := NewManager(Options{
+		Enabled:          true,
+		SampleCount:      2,
+		Concurrency:      2,
+		Timeout:          2 * time.Second,
+		TopCount:         5,
+		GoogleTestRounds: 1,
+		GoogleTestCount:  5,
+		CacheFile:        filepath.Join(t.TempDir(), "cf.json"),
+		TestHost:         "example.com",
+		CustomCIDRs:      cidrs,
+	})
+	m.cidrs = parseCIDRList(cidrs)
+	m.scanCIDRs = m.cidrs
+	m.probePort = edgePort
+	m.insecureSkipVerify = true
+	m.googleTestURL = googleSrv.URL + "/generate_204"
+	m.googleRoundDelay = 1 * time.Millisecond
+	m.geminiCacheTTL = 3 * time.Hour
+	m.SetProxyDialer(func(ctx context.Context, cfIP, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, googleU.Host)
+	})
+
+	// Seed 127.0.0.1 with a fresh verified-available Gemini result in the elite pool.
+	freshAt := time.Now().UTC().Add(-30 * time.Minute).Format(time.RFC3339)
+	m.mu.Lock()
+	m.pool["127.0.0.1"] = &PoolEntry{
+		IP:              "127.0.0.1",
+		IPVersion:       4,
+		Colo:            "NRT",
+		GeminiChecked:   true,
+		GeminiStatus:    "available",
+		GeminiRegion:    "JP",
+		GeminiSafe:      "safe",
+		GeminiCheckedAt: freshAt,
+		ProxyTested:     true,
+		Score:           100,
+		LastGoodAt:      freshAt,
+	}
+	m.candidates = []IPResult{{IP: "127.0.0.1"}, {IP: "127.0.0.2"}}
+	m.mu.Unlock()
+
+	var geminiCalls atomic.Int32
+	m.geminiCheckFn = func(context.Context, func(context.Context, string, string) (net.Conn, error), string, bool) GeminiCheckResult {
+		geminiCalls.Add(1)
+		return GeminiCheckResult{Status: "available", Region: "JP"}
+	}
+
+	// Regular scan: 127.0.0.1 reuses TTL cache, only 127.0.0.2 calls geminiCheckFn.
+	m.runScanWithOptions(context.Background(), false, false, false)
+	if got := geminiCalls.Load(); got != 1 {
+		t.Fatalf("regular scan gemini calls = %d, want 1 (TTL reuse for 127.0.0.1)", got)
+	}
+
+	// Force refresh scan: bypasses TTL cache, both IPs call geminiCheckFn.
+	geminiCalls.Store(0)
+	m.runScanWithOptions(context.Background(), false, false, true)
+	if got := geminiCalls.Load(); got != 2 {
+		t.Fatalf("force scan gemini calls = %d, want 2 (TTL bypassed)", got)
+	}
+}
+
+func TestGeminiEarlyStopAndContaminationPreserved(t *testing.T) {
+	var coloIdx atomic.Int32
+	colos := []string{"NRT", "SIN", "SJC", "DEN"}
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edgeSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c := colos[int(coloIdx.Add(1)-1)%len(colos)]
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, "fl=1f1\ncolo=%s\n", c)
+	}))
+	edgeSrv.Listener = ln
+	edgeSrv.StartTLS()
+	defer edgeSrv.Close()
+	_, edgePort, _ := net.SplitHostPort(ln.Addr().String())
+
+	googleSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer googleSrv.Close()
+	googleU, _ := url.Parse(googleSrv.URL)
+
+	cidrs := []string{
+		"127.0.0.1/32", "127.0.0.2/32", "127.0.0.3/32", "127.0.0.4/32",
+		"127.0.0.5/32", "127.0.0.6/32", "127.0.0.7/32", "127.0.0.8/32",
+	}
+	m := NewManager(Options{
+		Enabled:          true,
+		SampleCount:      8,
+		Concurrency:      4,
+		Timeout:          2 * time.Second,
+		TopCount:         8,
+		GoogleTestRounds: 1,
+		GoogleTestCount:  8,
+		CacheFile:        filepath.Join(t.TempDir(), "cf.json"),
+		TestHost:         "example.com",
+		CustomCIDRs:      cidrs,
+	})
+	m.cidrs = parseCIDRList(cidrs)
+	m.scanCIDRs = m.cidrs
+	m.probePort = edgePort
+	m.insecureSkipVerify = true
+	m.googleTestURL = googleSrv.URL + "/generate_204"
+	m.googleRoundDelay = 1 * time.Millisecond
+	m.geminiEarlyStopCount = 3
+	m.geminiMaxLiveProbes = 8
+	m.candidates = make([]IPResult, 0, len(cidrs))
+	for i := 1; i <= 8; i++ {
+		m.candidates = append(m.candidates, IPResult{IP: fmt.Sprintf("127.0.0.%d", i)})
+	}
+
+	m.SetProxyDialer(func(ctx context.Context, cfIP, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, googleU.Host)
+	})
+
+	var geminiCalls atomic.Int32
+	m.geminiCheckFn = func(context.Context, func(context.Context, string, string) (net.Conn, error), string, bool) GeminiCheckResult {
+		geminiCalls.Add(1)
+		time.Sleep(5 * time.Millisecond)
+		return GeminiCheckResult{Status: "available", Region: "JP"}
+	}
+
+	m.runScanWithOptions(context.Background(), false, false, false)
+
+	// With 3 workers and earlyStopCount=3, at most 5 calls can be in-flight before short-circuiting (< 8).
+	if got := geminiCalls.Load(); got >= 8 {
+		t.Fatalf("expected early-stop throttling (< 8 gemini calls), got %d", got)
+	}
+	snap := m.Snapshot()
+	if snap.CurrentIP == "" {
+		t.Fatalf("expected valid CurrentIP after throttled scan")
+	}
+	var verifiedTier0 int
+	for _, c := range snap.Candidates {
+		if geminiTier(c) == 0 {
+			verifiedTier0++
+		}
+	}
+	if verifiedTier0 < 3 {
+		t.Fatalf("expected at least 3 verified Tier 0 candidates, got %d", verifiedTier0)
+	}
+}

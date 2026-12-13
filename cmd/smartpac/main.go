@@ -161,6 +161,7 @@ func main() {
 	}
 	cfipMgr := cfip.NewManager(cfip.Options{
 		Enabled:         cfg.CFOptimizeEnabled(),
+		IPv6Enabled:     cfg.CFIPv6Enabled(),
 		SampleCount:     cfg.CFOptimize.SampleCount,
 		Concurrency:     cfg.CFOptimize.Concurrency,
 		Timeout:         time.Duration(cfg.CFOptimize.TimeoutMs) * time.Millisecond,

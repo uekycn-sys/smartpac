@@ -563,11 +563,13 @@
             <button class="pill-btn active" data-cf-filter="all">全部</button>
             <button class="pill-btn" data-cf-filter="gemini">Gemini 可用</button>
             <button class="pill-btn" data-cf-filter="pool">缓存池 IP</button>
+            <button class="pill-btn" data-cf-filter="v4">IPv4</button>
+            <button class="pill-btn" data-cf-filter="v6">IPv6</button>
           </div>
           <input id="cfSearch" type="search" placeholder="筛选 IP / 国家城市 / PoP / 网段..." style="width:230px">
         </div>
         <div class="toolbar-group">
-          <input id="manualCfIp" type="text" placeholder="手动输入 IPv4 (如 172.66.x.x)" style="width:205px">
+          <input id="manualCfIp" type="text" placeholder="手动输入 IPv4/IPv6 (如 172.66.x.x)" style="width:225px">
           <button class="btn btn-sm" id="manualCfBtn">指定 IP</button>
         </div>
       </div>
@@ -724,6 +726,12 @@
           <label>启用 Cloudflare 优选 IP</label>
           <label style="display:flex;align-items:center;gap:8px;color:var(--text);cursor:pointer;padding:6px 0">
             <input type="checkbox" id="cfgCfEnabled" style="width:auto"> 开启自动优选与故障切换
+          </label>
+        </div>
+        <div class="field">
+          <label>IPv6 双栈优选</label>
+          <label style="display:flex;align-items:center;gap:8px;color:var(--text);cursor:pointer;padding:6px 0">
+            <input type="checkbox" id="cfgCfIPv6Enabled" style="width:auto"> 自动探测本机 IPv6 并混合采样优选
           </label>
         </div>
         <div class="field">
@@ -1134,6 +1142,12 @@ function renderCFIP() {
       (cf.manualOverride ? '<span class="badge b-amber">手动指定</span>' : '<span class="badge b-teal">自动优选</span>')
     : '<span class="muted">等待首次优选扫描...</span>';
 
+  const ipv6Badge = !cf.ipv6Enabled
+    ? '<span class="badge b-slate">IPv6 已关闭</span>'
+    : (cf.ipv6Available
+      ? '<span class="badge b-teal">IPv6 双栈</span>'
+      : '<span class="badge b-slate" title="本机暂未检测到可用公网 IPv6，已自动跳过 IPv6 采样">仅 IPv4</span>');
+
   const metaParts = [];
   if (cf.testHost) metaParts.push('SNI: ' + cf.testHost);
   if (cf.poolSize) metaParts.push('缓存池: ' + cf.poolSize + ' IP');
@@ -1142,13 +1156,14 @@ function renderCFIP() {
   if (cf.lastUpdated) metaParts.push('更新: ' + fmtTime(cf.lastUpdated));
 
   banner.innerHTML =
-    '<div class="cf-banner-left">' + statusBadge + curHtml +
+    '<div class="cf-banner-left">' + statusBadge + ipv6Badge + curHtml +
       (cf.lastError ? ' <span class="badge b-red">' + esc(cf.lastError) + '</span>' : '') +
     '</div>' +
     '<div class="muted" style="font-size:12px">' + esc(metaParts.join(' · ')) + '</div>';
 
   const q = document.getElementById('cfSearch').value.trim().toLowerCase();
   const cands = (cf.candidates || []).filter(c => {
+    const isV6 = c.ipVersion === 6 || (c.ip && c.ip.includes(':'));
     if (cfFilter === 'gemini') {
       if (c.geminiChecked) {
         if (c.geminiStatus !== 'available') return false;
@@ -1157,8 +1172,10 @@ function renderCFIP() {
       }
     }
     if (cfFilter === 'pool' && !c.fromPool) return false;
+    if (cfFilter === 'v4' && isV6) return false;
+    if (cfFilter === 'v6' && !isV6) return false;
     if (!q) return true;
-    const hay = [c.ip, c.colo, c.countryCode, c.location, c.cidr, c.geminiRegion, c.geminiStatus].join(' ').toLowerCase();
+    const hay = [c.ip, isV6 ? 'ipv6 v6' : 'ipv4 v4', c.colo, c.countryCode, c.location, c.cidr, c.geminiRegion, c.geminiStatus].join(' ').toLowerCase();
     return hay.includes(q);
   });
 
@@ -1176,6 +1193,8 @@ function renderCFIP() {
     const lossBadge = lossPct === 0
       ? '<span class="badge b-green mono">0%</span>'
       : '<span class="badge b-amber mono">' + lossPct + '%</span>';
+    const isV6 = c.ipVersion === 6 || (c.ip && c.ip.includes(':'));
+    const verBadge = isV6 ? ' <span class="badge b-blue mono">v6</span>' : '';
     const poolBadge = c.fromPool ? ' <span class="badge b-teal">缓存池</span>' : '';
 
     let googleCell = '<span class="muted">未测代理</span>';
@@ -1193,7 +1212,7 @@ function renderCFIP() {
     }
 
     return '<tr class="' + (isCur ? 'is-active' : '') + '">' +
-      '<td><strong class="mono">' + esc(c.ip) + '</strong>' + poolBadge +
+      '<td><strong class="mono">' + esc(c.ip) + '</strong>' + verBadge + poolBadge +
         (c.cidr ? '<div class="muted mono" style="font-size:11px">' + esc(c.cidr) + '</div>' : '') +
       '</td>' +
       '<td>' + locationCellHTML(c.countryCode, c.location, c.colo) + '</td>' +
@@ -1262,6 +1281,7 @@ function populateSettingsForm(force = false) {
   if (settingsDirty && !force) return;
   const s = currentState.settings;
   document.getElementById('cfgCfEnabled').checked = !!s.cfEnabled;
+  document.getElementById('cfgCfIPv6Enabled').checked = s.cfIPv6Enabled !== false;
   document.getElementById('cfgCfTestHost').value = s.cfTestHost || '';
   document.getElementById('cfgCfSampleCount').value = s.cfSampleCount || 208;
   document.getElementById('cfgCfTopCount').value = s.cfTopCount || 15;
@@ -1298,6 +1318,7 @@ async function saveSettings() {
     proxyTimeoutMs: parseInt(document.getElementById('cfgProxyTimeoutMs').value, 10) || 4000,
     directSlowThresholdMs: parseInt(document.getElementById('cfgDirectSlowMs').value, 10) || 800,
     cfEnabled: document.getElementById('cfgCfEnabled').checked,
+    cfIPv6Enabled: document.getElementById('cfgCfIPv6Enabled').checked,
     cfTestHost: document.getElementById('cfgCfTestHost').value.trim(),
     cfSampleCount: parseInt(document.getElementById('cfgCfSampleCount').value, 10) || 208,
     cfTopCount: parseInt(document.getElementById('cfgCfTopCount').value, 10) || 15,
@@ -1436,8 +1457,8 @@ document.getElementById('nodesList').addEventListener('click', async e => {
 
 document.getElementById('cfScanBtn').addEventListener('click', async () => {
   try {
-    await api('/api/cfip/scan', { mode: 'full' });
-    showToast('已启动全网段优选与代理实测...');
+    await api('/api/cfip/scan', { mode: 'full', force: true });
+    showToast('已启动全网段优选与强制代理实测...');
     await refresh();
   } catch (e) { showToast(e.message); }
 });

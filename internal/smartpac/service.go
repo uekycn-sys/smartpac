@@ -60,6 +60,7 @@ type SettingsPayload struct {
 	ProxyTimeoutMs                 int      `json:"proxyTimeoutMs"`
 	DirectSlowThresholdMs          int      `json:"directSlowThresholdMs"`
 	CFEnabled                      bool     `json:"cfEnabled"`
+	CFIPv6Enabled                  *bool    `json:"cfIPv6Enabled,omitempty"`
 	CFSampleCount                  int      `json:"cfSampleCount"`
 	CFTopCount                     int      `json:"cfTopCount"`
 	CFRefreshIntervalMinutes       int      `json:"cfRefreshIntervalMinutes"`
@@ -849,12 +850,16 @@ func (s *Service) handleAPICFIPScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Mode string `json:"mode"`
+		Mode  string `json:"mode"`
+		Force *bool  `json:"force,omitempty"`
 	}
 	_ = readJSONBody(r, &body)
 	var started bool
-	if strings.EqualFold(strings.TrimSpace(body.Mode), "pool") {
+	mode := strings.TrimSpace(body.Mode)
+	if strings.EqualFold(mode, "pool") {
 		started = mgr.TriggerPoolScan()
+	} else if (body.Force != nil && *body.Force) || (body.Force == nil && strings.EqualFold(mode, "full")) {
+		started = mgr.TriggerForceScan()
 	} else {
 		started = mgr.TriggerScan()
 	}
@@ -1595,6 +1600,7 @@ func (s *Service) buildSettingsPayloadLocked() *SettingsPayload {
 	}
 	customCIDRs := make([]string, len(cf.CustomCIDRs))
 	copy(customCIDRs, cf.CustomCIDRs)
+	cfIPv6Enabled := s.cfg.CFIPv6Enabled()
 	return &SettingsPayload{
 		ProxyListen:                    s.cfg.EffectiveListen(),
 		PACListen:                      "",
@@ -1605,6 +1611,7 @@ func (s *Service) buildSettingsPayloadLocked() *SettingsPayload {
 		ProxyTimeoutMs:                 s.cfg.ProxyTimeoutMs,
 		DirectSlowThresholdMs:          s.cfg.DirectSlowThresholdMs,
 		CFEnabled:                      s.cfg.CFOptimizeEnabled(),
+		CFIPv6Enabled:                  &cfIPv6Enabled,
 		CFSampleCount:                  cf.SampleCount,
 		CFTopCount:                     cf.TopCount,
 		CFRefreshIntervalMinutes:       cf.RefreshIntervalMinutes,
@@ -1687,6 +1694,10 @@ func (s *Service) handleAPISettings(w http.ResponseWriter, r *http.Request) {
 		}
 		enabled := body.CFEnabled
 		s.cfg.CFOptimize.Enabled = &enabled
+		if body.CFIPv6Enabled != nil {
+			v6en := *body.CFIPv6Enabled
+			s.cfg.CFOptimize.IPv6Enabled = &v6en
+		}
 		if body.CFSampleCount > 0 {
 			s.cfg.CFOptimize.SampleCount = body.CFSampleCount
 		}
@@ -1738,6 +1749,7 @@ func (s *Service) handleAPISettings(w http.ResponseWriter, r *http.Request) {
 		}
 		cfOpts := cfip.Options{
 			Enabled:         s.cfg.CFOptimizeEnabled(),
+			IPv6Enabled:     s.cfg.CFIPv6Enabled(),
 			SampleCount:     s.cfg.CFOptimize.SampleCount,
 			Concurrency:     s.cfg.CFOptimize.Concurrency,
 			Timeout:         time.Duration(s.cfg.CFOptimize.TimeoutMs) * time.Millisecond,
