@@ -993,3 +993,144 @@ func TestHedgeWinOnSlowHealthyPrimaryDoesNotPenalizeOrPingPong(t *testing.T) {
 		t.Fatalf("ActiveNode = %q, want bpb (hedge win on slow primary must not ping-pong)", st.ActiveNode)
 	}
 }
+
+func TestPassiveTelemetryThrottlingProtectsWindowAndWeight(t *testing.T) {
+	now := time.Now()
+	h := newNodeHealth()
+
+	// Seed 10 active probe samples: 2 failures + 8 successes.
+	for i := 0; i < 10; i++ {
+		ts := now.Add(-time.Duration(20-i) * time.Second)
+		if i < 2 {
+			h.recordFailure(ts)
+		} else {
+			h.recordSuccess(200, ts)
+		}
+	}
+	if len(h.samples) != 10 {
+		t.Fatalf("seed samples = %d, want 10", len(h.samples))
+	}
+
+	// Simulate a burst of 30 concurrent browser requests within 300ms.
+	accepted := 0
+	for i := 0; i < 30; i++ {
+		if h.recordPassiveSuccess(120, now.Add(time.Duration(i)*10*time.Millisecond)) {
+			accepted++
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("passive samples accepted in burst = %d, want 1", accepted)
+	}
+	if len(h.samples) != 11 {
+		t.Fatalf("samples after burst = %d, want 11 (must not flush 20-sample window)", len(h.samples))
+	}
+	if h.samples[len(h.samples)-1].weight != passiveSampleWeight {
+		t.Fatalf("passive sample weight = %v, want %v", h.samples[len(h.samples)-1].weight, passiveSampleWeight)
+	}
+	if h.successRate >= 0.90 {
+		t.Fatalf("single passive sample should not wash out prior failures, successRate=%.3f", h.successRate)
+	}
+
+	// After passiveSampleMinInterval elapses, the next passive sample is accepted.
+	if !h.recordPassiveSuccess(150, now.Add(passiveSampleMinInterval+100*time.Millisecond)) {
+		t.Fatalf("expected passive sample after throttle interval to be accepted")
+	}
+	if len(h.samples) != 12 {
+		t.Fatalf("samples after interval = %d, want 12", len(h.samples))
+	}
+
+	// End-to-end failoverConn primary-success burst should also be throttled to 1 sample.
+	n1 := &managedNode{
+		name: "n1",
+		outbound: &stubOutbound{
+			name: "n1",
+			dialFunc: func(_ context.Context, _, _ string) (net.Conn, error) {
+				return newEchoHTTPPipeConn("HTTP/1.1 200 OK\r\n\r\n"), nil
+			},
+		},
+	}
+	n2 := &managedNode{
+		name: "n2",
+		outbound: &stubOutbound{
+			name: "n2",
+			dialFunc: func(_ context.Context, _, _ string) (net.Conn, error) {
+				return newEchoHTTPPipeConn("HTTP/1.1 200 OK\r\n\r\n"), nil
+			},
+		},
+	}
+	m := newTestManagerWithNodes([]*managedNode{n1, n2}, "n1")
+
+	for i := 0; i < 8; i++ {
+		conn, err := m.DialContext(context.Background(), "tcp", "example.com:80")
+		if err != nil {
+			t.Fatalf("burst DialContext %d failed: %v", i, err)
+		}
+		if _, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")); err != nil {
+			t.Fatalf("burst Write %d failed: %v", i, err)
+		}
+		buf := make([]byte, 32)
+		if _, err := conn.Read(buf); err != nil {
+			t.Fatalf("burst Read %d failed: %v", i, err)
+		}
+		_ = conn.Close()
+	}
+
+	m.mu.RLock()
+	gotSamples := len(n1.health.samples)
+	m.mu.RUnlock()
+	if gotSamples != 1 {
+		t.Fatalf("failoverConn burst recorded %d samples on n1, want 1", gotSamples)
+	}
+}
+
+func TestPassiveTelemetrySingleNodeSuccessAndNoFalsePenalty(t *testing.T) {
+	var shouldFail atomic.Bool
+	node := &managedNode{
+		name: "solo",
+		outbound: &stubOutbound{
+			name: "solo",
+			dialFunc: func(_ context.Context, _, _ string) (net.Conn, error) {
+				if shouldFail.Load() {
+					return nil, errors.New("target site unreachable")
+				}
+				return newEchoHTTPPipeConn("HTTP/1.1 200 OK\r\n\r\n"), nil
+			},
+		},
+	}
+	m := newTestManagerWithNodes([]*managedNode{node}, "solo")
+	m.autoSelect.Enabled = false
+
+	// 5 rapid successful dials on single-node path -> throttled to 1 passive sample.
+	for i := 0; i < 5; i++ {
+		conn, err := m.DialContext(context.Background(), "tcp", "example.com:443")
+		if err != nil {
+			t.Fatalf("DialContext %d failed: %v", i, err)
+		}
+		_ = conn.Close()
+	}
+
+	m.mu.RLock()
+	samplesAfterOK := len(node.health.samples)
+	hasSamples := node.health.hasSamples
+	m.mu.RUnlock()
+	if !hasSamples || samplesAfterOK != 1 {
+		t.Fatalf("single-node passive telemetry = (has=%v, samples=%d), want (true, 1)", hasSamples, samplesAfterOK)
+	}
+
+	// Subsequent target-site dial failures must NOT penalize the node or trigger cooldown.
+	shouldFail.Store(true)
+	for i := 0; i < 3; i++ {
+		if _, err := m.DialContext(context.Background(), "tcp", "dead-site.example:443"); err == nil {
+			t.Fatalf("expected error on attempt %d", i)
+		}
+	}
+
+	m.mu.RLock()
+	fails := node.health.consecutiveFails
+	state := node.health.healthState
+	samplesAfterFail := len(node.health.samples)
+	m.mu.RUnlock()
+	if fails != 0 || state == "cooldown" || samplesAfterFail != 1 {
+		t.Fatalf("single-node dial failure falsely penalized node: fails=%d state=%q samples=%d", fails, state, samplesAfterFail)
+	}
+}

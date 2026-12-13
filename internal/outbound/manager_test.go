@@ -3,9 +3,12 @@ package outbound
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -103,6 +106,26 @@ func TestSelectResetsActiveConnections(t *testing.T) {
 func TestLatencyDynamicHostAndDefaultTarget(t *testing.T) {
 	var seenReq atomic.Value
 	var seenTarget atomic.Value
+	var seenSNI atomic.Value
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			seenSNI.Store(r.TLS.ServerName)
+		}
+		seenReq.Store(fmt.Sprintf("%s %s Host=%s", r.Method, r.URL.Path, r.Host))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer tlsSrv.Close()
+
+	prevTLSFn := probeTLSConfigFn
+	probeTLSConfigFn = func(serverName string) *tls.Config {
+		return &tls.Config{
+			ServerName:         serverName,
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"http/1.1"},
+		}
+	}
+	defer func() { probeTLSConfigFn = prevTLSFn }()
 
 	m := &Manager{
 		nodes: []*managedNode{
@@ -110,8 +133,12 @@ func TestLatencyDynamicHostAndDefaultTarget(t *testing.T) {
 				name: "test-node",
 				outbound: &stubOutbound{
 					name: "test-node",
-					dialFunc: func(_ context.Context, _, address string) (net.Conn, error) {
+					dialFunc: func(ctx context.Context, network, address string) (net.Conn, error) {
 						seenTarget.Store(address)
+						if strings.HasSuffix(address, ":443") {
+							var d net.Dialer
+							return d.DialContext(ctx, network, tlsSrv.Listener.Addr().String())
+						}
 						clientConn, serverConn := net.Pipe()
 						go func() {
 							defer serverConn.Close()
@@ -133,24 +160,78 @@ func TestLatencyDynamicHostAndDefaultTarget(t *testing.T) {
 
 	ms, err := m.TestLatency(context.Background(), "test-node", "")
 	if err != nil {
-		t.Fatalf("TestLatency default failed: %v", err)
+		t.Fatalf("TestLatency default HTTPS failed: %v", err)
 	}
 	if ms < 1 {
 		t.Fatalf("ms = %d, want >= 1", ms)
 	}
-	if tgt, _ := seenTarget.Load().(string); tgt != "www.gstatic.com:80" {
-		t.Fatalf("default target = %q, want www.gstatic.com:80", tgt)
+	if tgt, _ := seenTarget.Load().(string); tgt != "www.gstatic.com:443" {
+		t.Fatalf("default target = %q, want www.gstatic.com:443", tgt)
 	}
-	if rq, _ := seenReq.Load().(string); !strings.Contains(rq, "Host=www.gstatic.com") {
-		t.Fatalf("request = %q, expected Host=www.gstatic.com", rq)
+	if sni, _ := seenSNI.Load().(string); sni != "www.gstatic.com" {
+		t.Fatalf("default SNI = %q, want www.gstatic.com", sni)
+	}
+	if rq, _ := seenReq.Load().(string); !strings.Contains(rq, "GET /generate_204") || !strings.Contains(rq, "Host=www.gstatic.com") {
+		t.Fatalf("request = %q, expected GET /generate_204 Host=www.gstatic.com", rq)
 	}
 
+	// Legacy plain host:port compatibility
 	_, err = m.TestLatency(context.Background(), "test-node", "example.org:80")
 	if err != nil {
-		t.Fatalf("TestLatency custom failed: %v", err)
+		t.Fatalf("TestLatency legacy host:port failed: %v", err)
+	}
+	if tgt, _ := seenTarget.Load().(string); tgt != "example.org:80" {
+		t.Fatalf("legacy target = %q, want example.org:80", tgt)
 	}
 	if rq, _ := seenReq.Load().(string); !strings.Contains(rq, "Host=example.org") {
 		t.Fatalf("custom request = %q, expected Host=example.org", rq)
+	}
+}
+
+func TestProbeSingleOutbound_HTTPSWithLocalTLSServer(t *testing.T) {
+	var seenPath atomic.Value
+	var seenTLS atomic.Bool
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath.Store(r.URL.RequestURI())
+		seenTLS.Store(r.TLS != nil && r.TLS.HandshakeComplete)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+
+	prevTLSFn := probeTLSConfigFn
+	probeTLSConfigFn = func(serverName string) *tls.Config {
+		return &tls.Config{
+			ServerName: serverName,
+			RootCAs:    pool,
+			NextProtos: []string{"http/1.1"},
+		}
+	}
+	defer func() { probeTLSConfigFn = prevTLSFn }()
+
+	ob := &stubOutbound{
+		name: "direct-local",
+		dialFunc: func(ctx context.Context, network, address string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, address)
+		},
+	}
+
+	ms, err := probeSingleOutbound(context.Background(), ob, srv.URL+"/generate_204")
+	if err != nil {
+		t.Fatalf("probeSingleOutbound HTTPS failed: %v", err)
+	}
+	if ms < 1 {
+		t.Fatalf("ms = %d, want >= 1", ms)
+	}
+	if !seenTLS.Load() {
+		t.Fatalf("expected real TLS handshake to complete")
+	}
+	if p, _ := seenPath.Load().(string); p != "/generate_204" {
+		t.Fatalf("request path = %q, want /generate_204", p)
 	}
 }
 
