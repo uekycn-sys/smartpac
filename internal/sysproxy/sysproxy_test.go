@@ -60,7 +60,7 @@ USB 10/100/1000 LAN
 }
 
 func TestDarwinStatusAndToggle(t *testing.T) {
-	const pacURL = "http://127.0.0.1:1181/1180.pac.txt"
+	const pacURL = "http://127.0.0.1:1180/proxy.pac.txt"
 
 	type svcState struct {
 		url     string
@@ -133,7 +133,7 @@ func TestDarwinStatusAndToggle(t *testing.T) {
 }
 
 func TestLinuxGNOMEStatusAndToggle(t *testing.T) {
-	const pacURL = "http://127.0.0.1:1181/1180.pac.txt"
+	const pacURL = "http://127.0.0.1:1180/proxy.pac.txt"
 	mode := "'none'"
 	autoURL := "''"
 
@@ -194,7 +194,7 @@ func TestLinuxGNOMEStatusAndToggle(t *testing.T) {
 }
 
 func TestLinuxKDE6AndKDE5StatusAndToggle(t *testing.T) {
-	const pacURL = "http://127.0.0.1:1181/1180.pac.txt"
+	const pacURL = "http://127.0.0.1:1180/proxy.pac.txt"
 
 	cases := []struct {
 		name     string
@@ -282,7 +282,7 @@ func TestLinuxKDE6AndKDE5StatusAndToggle(t *testing.T) {
 }
 
 func TestLinuxUnsupportedDesktop(t *testing.T) {
-	const pacURL = "http://127.0.0.1:1181/1180.pac.txt"
+	const pacURL = "http://127.0.0.1:1180/proxy.pac.txt"
 	m := &Manager{
 		PACURL:   pacURL,
 		runner:   &fakeRunner{handler: func(string, ...string) ([]byte, error) { return nil, errors.New("should not run") }},

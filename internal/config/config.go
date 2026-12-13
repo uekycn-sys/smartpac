@@ -38,7 +38,7 @@ type Config struct {
 	HTTPSListen              string            `json:"httpsListen,omitempty"`
 	HTTPSCert                string            `json:"httpsCert,omitempty"`
 	HTTPSKey                 string            `json:"httpsKey,omitempty"`
-	PACListen                string            `json:"pacListen"`
+	PACListen                string            `json:"pacListen,omitempty"` // Legacy field merged into ProxyListen
 	PACFile                  string            `json:"pacFile"`
 	DataFile                 string            `json:"dataFile"`
 	DirectTimeoutMs          int               `json:"directTimeoutMs"`
@@ -76,13 +76,13 @@ func (c *Config) AutoSelectEnabled() bool {
 	return *c.AutoSelect.Enabled
 }
 
-// Default returns a Config populated with sensible defaults compatible with smart-pac.js.
+// Default returns a Config populated with sensible defaults.
 func Default() *Config {
 	return &Config{
 		ProxyListen:              "127.0.0.1:1180",
 		HTTPSListen:              "",
-		PACListen:                "127.0.0.1:1181",
-		PACFile:                  "1180.pac.txt",
+		PACListen:                "",
+		PACFile:                  "proxy.pac.txt",
 		DataFile:                 ".smart-pac-data.json",
 		DirectTimeoutMs:          3000,
 		ProxyTimeoutMs:           4000,
@@ -99,6 +99,28 @@ func Default() *Config {
 	}
 }
 
+func unmarshalConfigJSON(raw []byte, cfg *Config) error {
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawFields); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, cfg); err != nil {
+		return err
+	}
+	hasProxyListen := false
+	if v, ok := rawFields["proxyListen"]; ok {
+		var s string
+		if json.Unmarshal(v, &s) == nil && strings.TrimSpace(s) != "" {
+			hasProxyListen = true
+		}
+	}
+	if !hasProxyListen && strings.TrimSpace(cfg.PACListen) != "" {
+		cfg.ProxyListen = strings.TrimSpace(cfg.PACListen)
+	}
+	cfg.PACListen = ""
+	return nil
+}
+
 // Load reads configuration from a JSON file (if path is non-empty), then applies SMART_PAC_* env overrides.
 func Load(path string) (*Config, error) {
 	cfg := Default()
@@ -107,7 +129,7 @@ func Load(path string) (*Config, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(raw, cfg); err != nil {
+		if err := unmarshalConfigJSON(raw, cfg); err != nil {
 			return nil, err
 		}
 	}
@@ -124,7 +146,7 @@ func LoadOrDefault(path string) (*Config, bool, error) {
 	if path != "" {
 		raw, err := os.ReadFile(path)
 		if err == nil {
-			if uerr := json.Unmarshal(raw, cfg); uerr != nil {
+			if uerr := unmarshalConfigJSON(raw, cfg); uerr != nil {
 				return nil, false, uerr
 			}
 			loaded = true
@@ -256,14 +278,31 @@ func (c *Config) Save(path string) error {
 	return nil
 }
 
+// EffectiveListen returns the unified local listen address, falling back to legacy PACListen or the default.
+func (c *Config) EffectiveListen() string {
+	if c != nil {
+		if v := strings.TrimSpace(c.ProxyListen); v != "" {
+			return v
+		}
+		if v := strings.TrimSpace(c.PACListen); v != "" {
+			return v
+		}
+	}
+	return "127.0.0.1:1180"
+}
+
 func (c *Config) normalizeDefaults() {
 	def := Default()
+	c.ProxyListen = strings.TrimSpace(c.ProxyListen)
+	c.PACListen = strings.TrimSpace(c.PACListen)
 	if c.ProxyListen == "" {
-		c.ProxyListen = def.ProxyListen
+		if c.PACListen != "" {
+			c.ProxyListen = c.PACListen
+		} else {
+			c.ProxyListen = def.ProxyListen
+		}
 	}
-	if c.PACListen == "" {
-		c.PACListen = def.PACListen
-	}
+	c.PACListen = ""
 	if c.PACFile == "" {
 		c.PACFile = def.PACFile
 	}
@@ -342,21 +381,27 @@ func (c *Config) normalizeDefaults() {
 }
 
 func (c *Config) applyEnv() {
-	// Compatibility with smart-pac.js environment variables
+	// Compatibility with smart-pac.js and legacy dual-port environment variables.
+	proxyEnvSet := false
 	if host, port, ok := splitEnvHostPort("SMART_PAC_UPSTREAM_HOST", "SMART_PAC_UPSTREAM_PORT", c.ProxyListen); ok {
 		c.ProxyListen = net.JoinHostPort(host, port)
-	}
-	if host, port, ok := splitEnvHostPort("SMART_PAC_LISTEN_HOST", "SMART_PAC_LISTEN_PORT", c.PACListen); ok {
-		c.PACListen = net.JoinHostPort(host, port)
+		proxyEnvSet = true
 	}
 	if v := strings.TrimSpace(os.Getenv("SMART_PAC_PROXY_LISTEN")); v != "" {
 		c.ProxyListen = v
+		proxyEnvSet = true
 	}
+	if !proxyEnvSet {
+		if host, port, ok := splitEnvHostPort("SMART_PAC_LISTEN_HOST", "SMART_PAC_LISTEN_PORT", c.ProxyListen); ok {
+			c.ProxyListen = net.JoinHostPort(host, port)
+		}
+		if v := strings.TrimSpace(os.Getenv("SMART_PAC_PAC_LISTEN")); v != "" {
+			c.ProxyListen = v
+		}
+	}
+	c.PACListen = ""
 	if v := strings.TrimSpace(os.Getenv("SMART_PAC_HTTPS_LISTEN")); v != "" {
 		c.HTTPSListen = v
-	}
-	if v := strings.TrimSpace(os.Getenv("SMART_PAC_PAC_LISTEN")); v != "" {
-		c.PACListen = v
 	}
 	if v := strings.TrimSpace(os.Getenv("SMART_PAC_FILE")); v != "" {
 		c.PACFile = v

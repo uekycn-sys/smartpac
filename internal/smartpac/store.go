@@ -2,7 +2,9 @@ package smartpac
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -105,13 +107,59 @@ func migrateStoreV1ToV2(s *Store) {
 	s.SchemaVersion = CurrentSchemaVersion
 }
 
-// AtomicWriteFile writes content to targetPath via a temporary file and rename.
+// AtomicWriteFile writes content to targetPath via a same-directory temporary file and atomic rename,
+// with short backoff retries and remove+rename fallback for transient Windows file locks.
 func AtomicWriteFile(targetPath string, content []byte) error {
-	tmpPath := targetPath + ".tmp"
-	if err := os.WriteFile(tmpPath, content, 0644); err != nil {
+	dir := filepath.Dir(targetPath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+
+	tmpFile, err := os.CreateTemp(dir, ".smartpac-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, targetPath)
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(content); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpPath, 0644)
+
+	var lastErr error
+	backoff := 10 * time.Millisecond
+	for attempt := 0; attempt < 5; attempt++ {
+		if err := os.Rename(tmpPath, targetPath); err == nil {
+			cleanupTmp = false
+			return nil
+		} else {
+			lastErr = err
+		}
+		if !errors.Is(lastErr, os.ErrNotExist) {
+			_ = os.Remove(targetPath)
+			if err := os.Rename(tmpPath, targetPath); err == nil {
+				cleanupTmp = false
+				return nil
+			} else {
+				lastErr = err
+			}
+		}
+		time.Sleep(backoff)
+		backoff *= 2
+	}
+	return lastErr
 }
 
 func strPtr(s string) *string { return &s }

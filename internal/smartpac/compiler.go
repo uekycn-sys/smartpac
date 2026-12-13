@@ -33,11 +33,17 @@ func formatES5ObjectLiteral(keys []string, indent string) string {
 func BuildPACContent(_ *Store, opts PACOptions) string {
 	lnHost := opts.ListenHost
 	if lnHost == "" {
+		lnHost = opts.UpstreamHost
+	}
+	if lnHost == "" {
 		lnHost = "127.0.0.1"
 	}
 	lnPort := opts.ListenPort
 	if lnPort == "" {
-		lnPort = "1181"
+		lnPort = opts.UpstreamPort
+	}
+	if lnPort == "" {
+		lnPort = "1180"
 	}
 
 	subdomainDirectKeys := append([]string(nil), SeedRules.SubdomainDirect...)

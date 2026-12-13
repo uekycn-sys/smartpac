@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -16,7 +17,7 @@ func TestLoadOrDefaultAndSave(t *testing.T) {
 	if loaded {
 		t.Fatalf("expected loaded=false for missing file")
 	}
-	if cfg.ProxyListen != "127.0.0.1:1180" || cfg.PACListen != "127.0.0.1:1181" {
+	if cfg.ProxyListen != "127.0.0.1:1180" || cfg.PACListen != "" || cfg.PACFile != "proxy.pac.txt" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 	if cfg.CFOptimize == nil || cfg.CFOptimize.SampleCount != 208 || cfg.CFOptimize.TopCount != 15 {
@@ -55,4 +56,65 @@ func TestLoadOrDefaultAndSave(t *testing.T) {
 	if reloaded.AutoSelect.ProbeIntervalSeconds != 45 || reloaded.AutoSelect.FailoverTimeoutMs != 2500 {
 		t.Fatalf("reloaded AutoSelect mismatch: %+v", reloaded.AutoSelect)
 	}
+}
+
+func TestLegacyConfigAndEnvCompatibility(t *testing.T) {
+	t.Run("legacy dual-port JSON keeps proxyListen and legacy pacFile", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.json")
+		raw := `{
+  "proxyListen": "127.0.0.1:1180",
+  "pacListen": "127.0.0.1:1181",
+  "pacFile": "1180.pac.txt"
+}`
+		if err := os.WriteFile(cfgPath, []byte(raw), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load legacy config failed: %v", err)
+		}
+		if cfg.ProxyListen != "127.0.0.1:1180" || cfg.PACListen != "" {
+			t.Fatalf("unexpected listen fields: proxyListen=%q pacListen=%q", cfg.ProxyListen, cfg.PACListen)
+		}
+		if cfg.PACFile != "1180.pac.txt" {
+			t.Fatalf("expected legacy pacFile preserved, got %q", cfg.PACFile)
+		}
+	})
+
+	t.Run("legacy pacListen-only JSON migrates to proxyListen", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.json")
+		raw := `{"pacListen": "127.0.0.1:1199"}`
+		if err := os.WriteFile(cfgPath, []byte(raw), 0644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load pacListen-only config failed: %v", err)
+		}
+		if cfg.ProxyListen != "127.0.0.1:1199" || cfg.PACListen != "" {
+			t.Fatalf("expected pacListen migrated to ProxyListen, got %q / %q", cfg.ProxyListen, cfg.PACListen)
+		}
+	})
+
+	t.Run("legacy SMART_PAC_PAC_LISTEN env fallback and precedence", func(t *testing.T) {
+		t.Setenv("SMART_PAC_PAC_LISTEN", "127.0.0.1:1281")
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("Load with SMART_PAC_PAC_LISTEN failed: %v", err)
+		}
+		if cfg.ProxyListen != "127.0.0.1:1281" {
+			t.Fatalf("expected SMART_PAC_PAC_LISTEN fallback, got %q", cfg.ProxyListen)
+		}
+
+		t.Setenv("SMART_PAC_PROXY_LISTEN", "127.0.0.1:1280")
+		cfg2, err := Load("")
+		if err != nil {
+			t.Fatalf("Load with both envs failed: %v", err)
+		}
+		if cfg2.ProxyListen != "127.0.0.1:1280" {
+			t.Fatalf("expected SMART_PAC_PROXY_LISTEN to take precedence, got %q", cfg2.ProxyListen)
+		}
+	})
 }
