@@ -83,8 +83,8 @@ func TestSmartPAC_DialPacketRouting_DirectVsUpstream(t *testing.T) {
 
 	dir := t.TempDir()
 	cfg := config.Default()
-	cfg.PACListen = "127.0.0.1:0"
-	cfg.PACFile = filepath.Join(dir, "1180.pac.txt")
+	cfg.ProxyListen = "127.0.0.1:0"
+	cfg.PACFile = filepath.Join(dir, "proxy.pac.txt")
 	cfg.DataFile = filepath.Join(dir, ".smart-pac-data.json")
 
 	svc := NewService(cfg, mgr)

@@ -46,25 +46,29 @@ function Resolve-SmartPACExe {
 function Get-HealthURL {
     param([string]$CfgFile)
 
-    $pacListen = "127.0.0.1:1181"
+    $listenAddr = "127.0.0.1:1180"
     if ($CfgFile -and (Test-Path $CfgFile)) {
         try {
             $cfg = Get-Content -Path $CfgFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($cfg.pac_listen) {
-                $pacListen = [string]$cfg.pac_listen
+            if ($cfg.proxyListen) {
+                $listenAddr = [string]$cfg.proxyListen
+            } elseif ($cfg.pacListen) {
+                $listenAddr = [string]$cfg.pacListen
+            } elseif ($cfg.pac_listen) {
+                $listenAddr = [string]$cfg.pac_listen
             }
         } catch {
             # Ignore parse errors and fall back to default listen address
         }
     }
 
-    if ($pacListen -match '^(0\.0\.0\.0|::|\[::\]):(\d+)$') {
-        $pacListen = "127.0.0.1:$($Matches[2])"
-    } elseif ($pacListen -match '^:(\d+)$') {
-        $pacListen = "127.0.0.1:$($Matches[1])"
+    if ($listenAddr -match '^(0\.0\.0\.0|::|\[::\]):(\d+)$') {
+        $listenAddr = "127.0.0.1:$($Matches[2])"
+    } elseif ($listenAddr -match '^:(\d+)$') {
+        $listenAddr = "127.0.0.1:$($Matches[1])"
     }
 
-    return "http://$pacListen/api/state"
+    return "http://$listenAddr/api/state"
 }
 
 function Test-ServiceReady {

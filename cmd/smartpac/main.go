@@ -21,7 +21,6 @@ import (
 	"github.com/uekycn-sys/smartpac/internal/config"
 	"github.com/uekycn-sys/smartpac/internal/inbound/httpproxy"
 	"github.com/uekycn-sys/smartpac/internal/inbound/httpsproxy"
-	"github.com/uekycn-sys/smartpac/internal/inbound/mixed"
 	"github.com/uekycn-sys/smartpac/internal/outbound"
 	"github.com/uekycn-sys/smartpac/internal/outbound/vless"
 	"github.com/uekycn-sys/smartpac/internal/smartpac"
@@ -68,10 +67,10 @@ func main() {
 
 	flag.StringVar(&configPath, "c", "", "Path to JSON config file (optional; defaults to auto-resolved config.json)")
 	flag.Var(&uris, "u", "Outbound proxy URI (repeatable, e.g. vless://... or hysteria2://...)")
-	flag.StringVar(&proxyListen, "proxy-listen", "", "Local SOCKS5/HTTP/HTTPS-CONNECT mixed proxy listen address (default 127.0.0.1:1180)")
+	flag.StringVar(&proxyListen, "proxy-listen", "", "Unified local SmartPAC + SOCKS5/HTTP/HTTPS-CONNECT proxy, PAC & Dashboard listen address (default 127.0.0.1:1180)")
 	flag.StringVar(&httpsListen, "https-listen", "", "Optional local TLS-wrapped HTTPS proxy listen address (e.g. 127.0.0.1:1182)")
-	flag.StringVar(&pacListen, "pac-listen", "", "Smart PAC learner + PAC HTTP + Dashboard listen address (default 127.0.0.1:1181)")
-	flag.StringVar(&pacFile, "pac-file", "", "Generated ES5 PAC file path (default 1180.pac.txt)")
+	flag.StringVar(&pacListen, "pac-listen", "", "Deprecated alias for -proxy-listen (merged into unified port 127.0.0.1:1180)")
+	flag.StringVar(&pacFile, "pac-file", "", "Generated ES5 PAC file path (default proxy.pac.txt)")
 	flag.StringVar(&dataFile, "data-file", "", "Smart PAC state JSON file path (default .smart-pac-data.json)")
 	flag.StringVar(&logFile, "log-file", defaultLogFile, "Optional log file path (defaults to smartpac.log on Windows)")
 	flag.BoolVar(&initPAC, "init-pac", false, "Generate baseline PAC file and exit")
@@ -113,12 +112,12 @@ func main() {
 
 	if proxyListen != "" {
 		cfg.ProxyListen = proxyListen
+	} else if pacListen != "" {
+		cfg.ProxyListen = pacListen
 	}
+	cfg.PACListen = ""
 	if httpsListen != "" {
 		cfg.HTTPSListen = httpsListen
-	}
-	if pacListen != "" {
-		cfg.PACListen = pacListen
 	}
 	if pacFile != "" {
 		cfg.PACFile = pacFile
@@ -130,13 +129,14 @@ func main() {
 		cfg.Nodes = append([]string(nil), uris...)
 	}
 
+	listenAddr := cfg.EffectiveListen()
+	lnHost, lnPort := config.SplitHostPortOrDefault(listenAddr, "127.0.0.1", "1180")
+
 	if initPAC {
-		upHost, upPort := config.SplitHostPortOrDefault(cfg.ProxyListen, "127.0.0.1", "1180")
-		lnHost, lnPort := config.SplitHostPortOrDefault(cfg.PACListen, "127.0.0.1", "1181")
 		store := smartpac.LoadStore(cfg.DataFile)
 		pacText := smartpac.BuildPACContent(store, smartpac.PACOptions{
-			UpstreamHost: upHost,
-			UpstreamPort: upPort,
+			UpstreamHost: lnHost,
+			UpstreamPort: lnPort,
 			ListenHost:   lnHost,
 			ListenPort:   lnPort,
 		})
@@ -147,9 +147,8 @@ func main() {
 		return
 	}
 
-	lnHost, lnPort := config.SplitHostPortOrDefault(cfg.PACListen, "127.0.0.1", "1181")
 	dashBase := "http://" + net.JoinHostPort(dashboardHost(lnHost), lnPort)
-	pacURL := dashBase + "/1180.pac.txt"
+	pacURL := dashBase + "/proxy.pac.txt"
 
 	if !silent && isDashboardAlive(dashBase) {
 		openBrowser(dashBase + "/")
@@ -207,18 +206,9 @@ func main() {
 	go cfipMgr.Start(ctx)
 	go mgr.StartAutoSelect(ctx)
 
-	// 1. Direct-to-outbound local proxy (SOCKS5 + HTTP + HTTPS CONNECT) on cfg.ProxyListen
-	upstreamProxy := mixed.New(cfg.ProxyListen, mgr.DialContext, cfg.AuthUsername, cfg.AuthPassword, nil)
-	upstreamProxy.SetPacketDialer(mgr.DialPacket)
-	mgr.RegisterConnResetter(upstreamProxy.CloseIdleConnections)
-	errCh := make(chan error, 3)
-	go func() {
-		if err := upstreamProxy.Start(ctx); err != nil {
-			errCh <- fmt.Errorf("upstream proxy: %w", err)
-		}
-	}()
+	errCh := make(chan error, 2)
 
-	// 2. Optional TLS-wrapped HTTPS proxy listener on cfg.HTTPSListen
+	// 1. Optional TLS-wrapped HTTPS proxy listener on cfg.HTTPSListen
 	var tlsProxy *httpsproxy.Server
 	if cfg.HTTPSListen != "" {
 		var auth *httpproxy.Auth
@@ -234,7 +224,7 @@ func main() {
 		}()
 	}
 
-	// 3. Smart PAC Learner + PAC HTTP server + Web Dashboard on cfg.PACListen
+	// 2. Unified SmartPAC Proxy (SOCKS5 + HTTP/HTTPS CONNECT) + PAC HTTP server + Web Dashboard on cfg.ProxyListen
 	pacSvc := smartpac.NewService(cfg, mgr)
 	pacSvc.SetCFIPManager(cfipMgr)
 	pacSvc.SetConfigPath(absCfgPath)
@@ -269,7 +259,6 @@ func main() {
 	}
 
 	_ = pacSvc.Close()
-	_ = upstreamProxy.Close()
 	if tlsProxy != nil {
 		_ = tlsProxy.Close()
 	}
@@ -326,17 +315,17 @@ func printBanner(w io.Writer, cfg *config.Config, mgr *outbound.Manager) {
 	if info, ok := mgr.ActiveInfo(); ok {
 		activeLabel = fmt.Sprintf("%s [%s -> %s]", info.Name, strings.ToUpper(info.Protocol), info.Address)
 	}
-	lnHost, lnPort := config.SplitHostPortOrDefault(cfg.PACListen, "127.0.0.1", "1181")
-	pacBase := net.JoinHostPort(lnHost, lnPort)
+	listenAddr := cfg.EffectiveListen()
+	lnHost, lnPort := config.SplitHostPortOrDefault(listenAddr, "127.0.0.1", "1180")
+	pacBase := net.JoinHostPort(dashboardHost(lnHost), lnPort)
 
 	fmt.Fprintf(w, "smartpac v%s started\n", version)
 	fmt.Fprintf(w, "  Active Outbound : %s (total nodes: %d)\n", activeLabel, len(mgr.List()))
-	fmt.Fprintf(w, "  Local Proxy     : %s (SOCKS5 / HTTP / HTTPS CONNECT)\n", cfg.ProxyListen)
+	fmt.Fprintf(w, "  Unified Listen  : %s (SmartPAC SOCKS5 / HTTP / HTTPS CONNECT + Web UI)\n", listenAddr)
 	if cfg.HTTPSListen != "" {
 		fmt.Fprintf(w, "  HTTPS TLS Proxy : %s (HTTPS TLS proxy)\n", cfg.HTTPSListen)
 	}
-	fmt.Fprintf(w, "  Smart PAC Proxy : %s (Self-learning HTTP/HTTPS/SOCKS5)\n", cfg.PACListen)
-	fmt.Fprintf(w, "  PAC URL         : http://%s/1180.pac.txt (file: %s)\n", pacBase, cfg.PACFile)
+	fmt.Fprintf(w, "  PAC URL         : http://%s/proxy.pac.txt (file: %s)\n", pacBase, cfg.PACFile)
 	fmt.Fprintf(w, "  Web Dashboard   : http://%s/\n", pacBase)
 }
 
