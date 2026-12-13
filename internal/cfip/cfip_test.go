@@ -1035,8 +1035,9 @@ func TestGeminiTTLReuseAndForceRefresh(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, network, googleU.Host)
 	})
 
-	// Seed 127.0.0.1 with a fresh verified-available Gemini result in the elite pool.
+	// Seed 127.0.0.1 with a fresh verified-available Gemini result and 127.0.0.2 with an expired one.
 	freshAt := time.Now().UTC().Add(-30 * time.Minute).Format(time.RFC3339)
+	staleAt := time.Now().UTC().Add(-5 * time.Hour).Format(time.RFC3339)
 	m.mu.Lock()
 	m.pool["127.0.0.1"] = &PoolEntry{
 		IP:              "127.0.0.1",
@@ -1050,6 +1051,19 @@ func TestGeminiTTLReuseAndForceRefresh(t *testing.T) {
 		ProxyTested:     true,
 		Score:           100,
 		LastGoodAt:      freshAt,
+	}
+	m.pool["127.0.0.2"] = &PoolEntry{
+		IP:              "127.0.0.2",
+		IPVersion:       4,
+		Colo:            "NRT",
+		GeminiChecked:   true,
+		GeminiStatus:    "available",
+		GeminiRegion:    "JP",
+		GeminiSafe:      "safe",
+		GeminiCheckedAt: staleAt,
+		ProxyTested:     true,
+		Score:           110,
+		LastGoodAt:      staleAt,
 	}
 	m.candidates = []IPResult{{IP: "127.0.0.1"}, {IP: "127.0.0.2"}}
 	m.mu.Unlock()
