@@ -14,7 +14,6 @@ import (
 )
 
 const (
-	minSavedImageBytes = 2 * 1024
 	maxSavedImageBytes = 20 * 1024 * 1024
 	imageSaveQueueSize = 128
 )
@@ -24,6 +23,7 @@ type imageSaveJob struct {
 	host            string
 	ext             string
 	contentEncoding string
+	minBytes        int
 	raw             []byte
 }
 
@@ -66,16 +66,21 @@ func imageExtFromContentType(ct string) (string, bool) {
 	}
 }
 
-func enqueueImageSave(baseDir, host, ext, contentEncoding string, raw []byte) {
+func enqueueImageSave(baseDir, host, ext, contentEncoding string, minKB int, raw []byte) {
 	dir := strings.TrimSpace(baseDir)
 	if dir == "" || ext == "" || len(raw) == 0 {
 		return
+	}
+	minBytes := 0
+	if minKB > 0 {
+		minBytes = minKB * 1024
 	}
 	job := imageSaveJob{
 		baseDir:         dir,
 		host:            sanitizeHostDir(host),
 		ext:             ext,
 		contentEncoding: strings.ToLower(strings.TrimSpace(contentEncoding)),
+		minBytes:        minBytes,
 		raw:             raw,
 	}
 	select {
@@ -90,7 +95,7 @@ func persistImageJob(job imageSaveJob) error {
 	if err != nil {
 		return err
 	}
-	if len(data) < minSavedImageBytes || len(data) > maxSavedImageBytes {
+	if (job.minBytes > 0 && len(data) < job.minBytes) || len(data) > maxSavedImageBytes {
 		return nil
 	}
 	sum := sha256.Sum256(data)

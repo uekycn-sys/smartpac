@@ -30,6 +30,7 @@ type Config struct {
 	Fingerprint     string
 	SaveImages      bool
 	SaveImagesDir   string
+	SaveImagesMinKB int
 }
 
 func NormalizeEgressMode(mode string) (string, error) {
@@ -59,6 +60,9 @@ func (c *Config) Normalize() {
 	c.LogPath = strings.TrimSpace(c.LogPath)
 	c.DataDir = strings.TrimSpace(c.DataDir)
 	c.SaveImagesDir = strings.TrimSpace(c.SaveImagesDir)
+	if c.SaveImagesMinKB < 0 {
+		c.SaveImagesMinKB = 0
+	}
 	if strings.TrimSpace(c.Fingerprint) == "" {
 		c.Fingerprint = "chrome"
 	}

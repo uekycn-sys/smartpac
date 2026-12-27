@@ -1953,6 +1953,13 @@ func (s *Service) buildLocalProxyConfigLocked() localproxy.Config {
 	if lp.SaveImages != nil {
 		saveImages = *lp.SaveImages
 	}
+	saveImagesMinKB := 2
+	if lp.SaveImagesMinKB != nil {
+		saveImagesMinKB = *lp.SaveImagesMinKB
+		if saveImagesMinKB < 0 {
+			saveImagesMinKB = 0
+		}
+	}
 	return localproxy.Config{
 		Listen:          listen,
 		DataDir:         s.localProxyDataDirLocked(),
@@ -1963,6 +1970,7 @@ func (s *Service) buildLocalProxyConfigLocked() localproxy.Config {
 		LogPath:         strings.TrimSpace(lp.LogPath),
 		SaveImages:      saveImages,
 		SaveImagesDir:   strings.TrimSpace(lp.SaveImagesDir),
+		SaveImagesMinKB: saveImagesMinKB,
 		Sites:           append([]string(nil), lp.Sites...),
 		DialContext:     dialFn,
 	}
@@ -2003,6 +2011,11 @@ func (s *Service) persistLocalProxyConfig(nextCfg localproxy.Config, enabled boo
 	saveImgs := nextCfg.SaveImages
 	lpCfg.SaveImages = &saveImgs
 	lpCfg.SaveImagesDir = strings.TrimSpace(nextCfg.SaveImagesDir)
+	minKB := nextCfg.SaveImagesMinKB
+	if minKB < 0 {
+		minKB = 0
+	}
+	lpCfg.SaveImagesMinKB = &minKB
 	cfgPath := s.configPath
 	var saveErr error
 	if cfgPath != "" {
@@ -2035,7 +2048,7 @@ func (s *Service) syncLocalProxySitesConfig(lp *localproxy.Service) {
 	}
 }
 
-func (s *Service) prepareLocalProxyUpdate(listen, egressMode, proxyURL *string, mirrorJS *bool, fingerprint, logPath *string, saveImages *bool, saveImagesDir *string) (localproxy.Config, error) {
+func (s *Service) prepareLocalProxyUpdate(listen, egressMode, proxyURL *string, mirrorJS *bool, fingerprint, logPath *string, saveImages *bool, saveImagesDir *string, saveImagesMinKB *int) (localproxy.Config, error) {
 	s.mu.Lock()
 	cfg := s.buildLocalProxyConfigLocked()
 	s.mu.Unlock()
@@ -2091,6 +2104,12 @@ func (s *Service) prepareLocalProxyUpdate(listen, egressMode, proxyURL *string, 
 	if saveImagesDir != nil {
 		cfg.SaveImagesDir = strings.TrimSpace(*saveImagesDir)
 	}
+	if saveImagesMinKB != nil {
+		if *saveImagesMinKB < 0 {
+			return localproxy.Config{}, fmt.Errorf("saveImagesMinKB 不能为负数")
+		}
+		cfg.SaveImagesMinKB = *saveImagesMinKB
+	}
 	return cfg, nil
 }
 
@@ -2131,6 +2150,7 @@ func (s *Service) handleAPILocalProxyToggle(w http.ResponseWriter, r *http.Reque
 		LogPath         *string `json:"logPath,omitempty"`
 		SaveImages      *bool   `json:"saveImages,omitempty"`
 		SaveImagesDir   *string `json:"saveImagesDir,omitempty"`
+		SaveImagesMinKB *int    `json:"saveImagesMinKB,omitempty"`
 	}
 	if err := readJSONBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -2159,7 +2179,7 @@ func (s *Service) handleAPILocalProxyToggle(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	nextCfg, err := s.prepareLocalProxyUpdate(body.Listen, body.EgressMode, body.ProxyURL, body.MirrorJSCookies, body.Fingerprint, body.LogPath, body.SaveImages, body.SaveImagesDir)
+	nextCfg, err := s.prepareLocalProxyUpdate(body.Listen, body.EgressMode, body.ProxyURL, body.MirrorJSCookies, body.Fingerprint, body.LogPath, body.SaveImages, body.SaveImagesDir, body.SaveImagesMinKB)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "enabled": s.localProxyEnabled(), "localProxy": lp.State()})
 		return
@@ -2205,12 +2225,13 @@ func (s *Service) handleAPILocalProxyEgress(w http.ResponseWriter, r *http.Reque
 		LogPath         *string `json:"logPath,omitempty"`
 		SaveImages      *bool   `json:"saveImages,omitempty"`
 		SaveImagesDir   *string `json:"saveImagesDir,omitempty"`
+		SaveImagesMinKB *int    `json:"saveImagesMinKB,omitempty"`
 	}
 	if err := readJSONBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	nextCfg, err := s.prepareLocalProxyUpdate(body.Listen, body.EgressMode, body.ProxyURL, body.MirrorJSCookies, body.Fingerprint, body.LogPath, body.SaveImages, body.SaveImagesDir)
+	nextCfg, err := s.prepareLocalProxyUpdate(body.Listen, body.EgressMode, body.ProxyURL, body.MirrorJSCookies, body.Fingerprint, body.LogPath, body.SaveImages, body.SaveImagesDir, body.SaveImagesMinKB)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "localProxy": lp.State()})
 		return

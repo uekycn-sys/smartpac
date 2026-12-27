@@ -860,12 +860,16 @@
         <div class="field">
           <label>自动保存图片</label>
           <label style="display:flex;align-items:center;gap:8px;color:var(--text);cursor:pointer;padding:8px 0">
-            <input type="checkbox" id="lpSaveImages" style="width:auto"> 保存经过的图片到本地（跳过 <2KB 与 SVG）
+            <input type="checkbox" id="lpSaveImages" style="width:auto"> 保存经过的图片到本地（跳过 SVG）
           </label>
         </div>
         <div class="field">
-          <label for="lpSaveImagesDir">图片保存目录（留空默认 DataDir/saved-images）</label>
-          <input type="text" id="lpSaveImagesDir" placeholder="例如 saved-images 或 D:\images">
+          <label for="lpSaveImagesMinKB">最小图片大小 (KB，0 为不过滤)</label>
+          <input type="number" id="lpSaveImagesMinKB" min="0" step="1" placeholder="2">
+        </div>
+        <div class="field">
+          <label for="lpSaveImagesDir">图片保存目录（留空默认 %AppData%\smartpac\saved-images）</label>
+          <input type="text" id="lpSaveImagesDir" placeholder="留空默认 UserConfigDir/smartpac/saved-images">
         </div>
       </div>
 
@@ -1764,6 +1768,7 @@ function populateLocalProxyForm(force = false) {
   document.getElementById('lpMirrorJSCookies').checked = lpState.mirrorJSCookies !== false;
   document.getElementById('lpSaveImages').checked = !!lpState.saveImages;
   document.getElementById('lpSaveImagesDir').value = lpState.saveImagesDir || '';
+  document.getElementById('lpSaveImagesMinKB').value = (lpState.saveImagesMinKB !== undefined && lpState.saveImagesMinKB !== null) ? lpState.saveImagesMinKB : 2;
   lpDirty = false;
   lpLoadedOnce = true;
 }
@@ -1777,7 +1782,8 @@ function collectLocalProxyForm() {
     logPath: document.getElementById('lpLogPath').value.trim(),
     mirrorJSCookies: document.getElementById('lpMirrorJSCookies').checked,
     saveImages: document.getElementById('lpSaveImages').checked,
-    saveImagesDir: document.getElementById('lpSaveImagesDir').value.trim()
+    saveImagesDir: document.getElementById('lpSaveImagesDir').value.trim(),
+    saveImagesMinKB: Math.max(0, parseInt(document.getElementById('lpSaveImagesMinKB').value, 10) || 0)
   };
 }
 
@@ -1907,7 +1913,7 @@ async function fetchLocalProxyState(forceForm = false) {
 }
 
 document.getElementById('tab-localproxy').addEventListener('input', e => {
-  if (['lpListen', 'lpProxyURL', 'lpLogPath', 'lpSaveImagesDir'].includes(e.target.id)) lpDirty = true;
+  if (['lpListen', 'lpProxyURL', 'lpLogPath', 'lpSaveImagesDir', 'lpSaveImagesMinKB'].includes(e.target.id)) lpDirty = true;
 });
 document.getElementById('tab-localproxy').addEventListener('change', e => {
   if (['lpEgressMode', 'lpFingerprint', 'lpMirrorJSCookies', 'lpSaveImages'].includes(e.target.id)) lpDirty = true;

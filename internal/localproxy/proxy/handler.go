@@ -79,10 +79,14 @@ func (h *Handler) SetMirrorJSCookies(enabled bool) {
 	h.mu.Unlock()
 }
 
-func (h *Handler) SetSaveImages(enabled bool, dir string) {
+func (h *Handler) SetSaveImages(enabled bool, dir string, minKB int) {
+	if minKB < 0 {
+		minKB = 0
+	}
 	h.mu.Lock()
 	h.cfg.SaveImages = enabled
 	h.cfg.SaveImagesDir = strings.TrimSpace(dir)
+	h.cfg.SaveImagesMinKB = minKB
 	h.mu.Unlock()
 }
 
@@ -101,10 +105,10 @@ func (h *Handler) CloseIdleConnections() {
 	}
 }
 
-func (h *Handler) snapshotRuntime() (*http.Client, DialContextFunc, *audit.Logger, bool, bool, bool, bool, string, bool, string) {
+func (h *Handler) snapshotRuntime() (*http.Client, DialContextFunc, *audit.Logger, bool, bool, bool, bool, string, bool, string, int) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return h.client, h.dialFn, h.logger, h.cfg.ReadOnly, h.cfg.MirrorJSCookies, h.cfg.NoJSHook, h.cfg.Insecure, h.cfg.Fingerprint, h.cfg.SaveImages, h.cfg.SaveImagesDir
+	return h.client, h.dialFn, h.logger, h.cfg.ReadOnly, h.cfg.MirrorJSCookies, h.cfg.NoJSHook, h.cfg.Insecure, h.cfg.Fingerprint, h.cfg.SaveImages, h.cfg.SaveImagesDir, h.cfg.SaveImagesMinKB
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -122,7 +126,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, _, logger, readOnly, mirrorJS, noJSHook, _, _, saveImages, saveImagesDir := h.snapshotRuntime()
+	client, _, logger, readOnly, mirrorJS, noJSHook, _, _, saveImages, saveImagesDir, saveImagesMinKB := h.snapshotRuntime()
 
 	if readOnly && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 		http.Error(w, "blocked by read-only mode", http.StatusMethodNotAllowed)
@@ -185,7 +189,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(w, io.TeeReader(resp.Body, capBuf))
 				if !capBuf.overflow && capBuf.buf.Len() > 0 {
 					rawImg := append([]byte(nil), capBuf.buf.Bytes()...)
-					enqueueImageSave(saveImagesDir, upstream.Hostname(), ext, contentEnc, rawImg)
+					enqueueImageSave(saveImagesDir, upstream.Hostname(), ext, contentEnc, saveImagesMinKB, rawImg)
 				}
 				logger.LogWithCookies(r.Method, upstream.Host, outReq.URL.RequestURI(), resp.StatusCode, rawReqHeaders, rawRespHeaders, nil, ct, cookieNames)
 				return
@@ -308,7 +312,7 @@ func (h *Handler) handleWebSocket(w http.ResponseWriter, r *http.Request, upstre
 		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
 		return
 	}
-	_, dialFn, _, _, _, _, insecure, fingerprint, _, _ := h.snapshotRuntime()
+	_, dialFn, _, _, _, _, insecure, fingerprint, _, _, _ := h.snapshotRuntime()
 
 	host := upstream.Hostname()
 	port := upstream.Port()

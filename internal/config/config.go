@@ -44,6 +44,7 @@ type LocalProxyConfig struct {
 	LogPath         string   `json:"logPath,omitempty"`
 	SaveImages      *bool    `json:"saveImages,omitempty"`
 	SaveImagesDir   string   `json:"saveImagesDir,omitempty"`
+	SaveImagesMinKB *int     `json:"saveImagesMinKB,omitempty"`
 	Sites           []string `json:"sites,omitempty"`
 }
 

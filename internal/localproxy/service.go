@@ -31,6 +31,7 @@ type Config struct {
 	LogPath         string
 	SaveImages      bool
 	SaveImagesDir   string
+	SaveImagesMinKB int
 	Sites           []string
 	ReadOnly        bool
 	NoJSHook        bool
@@ -59,6 +60,7 @@ type State struct {
 	LogPath         string `json:"logPath,omitempty"`
 	SaveImages      bool   `json:"saveImages"`
 	SaveImagesDir   string `json:"saveImagesDir,omitempty"`
+	SaveImagesMinKB int    `json:"saveImagesMinKB"`
 	SitesFile       string `json:"sitesFile,omitempty"`
 	LastError       string `json:"lastError,omitempty"`
 	Sites           []Site `json:"sites"`
@@ -116,6 +118,9 @@ func normalizeConfig(cfg Config) Config {
 	cfg.ProxyURL = strings.TrimSpace(cfg.ProxyURL)
 	cfg.LogPath = strings.TrimSpace(cfg.LogPath)
 	cfg.SaveImagesDir = strings.TrimSpace(cfg.SaveImagesDir)
+	if cfg.SaveImagesMinKB < 0 {
+		cfg.SaveImagesMinKB = 0
+	}
 	if mode, err := lpconfig.NormalizeEgressMode(cfg.EgressMode); err == nil {
 		cfg.EgressMode = mode
 	} else {
@@ -163,6 +168,7 @@ func (s *Service) buildInternalConfigLocked() *lpconfig.Config {
 		Fingerprint:     s.cfg.Fingerprint,
 		SaveImages:      s.cfg.SaveImages,
 		SaveImagesDir:   saveImagesDir,
+		SaveImagesMinKB: s.cfg.SaveImagesMinKB,
 	}
 }
 
@@ -300,6 +306,7 @@ func (s *Service) State() State {
 	}
 	saveImages := s.cfg.SaveImages
 	saveImagesDir := s.cfg.SaveImagesDir
+	saveImagesMinKB := s.cfg.SaveImagesMinKB
 	sitesFile := s.sitesFile
 	lastErr := s.lastError
 	localBase := s.reg.LocalBase()
@@ -336,6 +343,7 @@ func (s *Service) State() State {
 		LogPath:         logPath,
 		SaveImages:      saveImages,
 		SaveImagesDir:   saveImagesDir,
+		SaveImagesMinKB: saveImagesMinKB,
 		SitesFile:       sitesFile,
 		LastError:       lastErr,
 		Sites:           sites,
@@ -483,6 +491,7 @@ func (s *Service) Configure(cfg Config) error {
 		Fingerprint:     norm.Fingerprint,
 		SaveImages:      norm.SaveImages,
 		SaveImagesDir:   saveImagesDir,
+		SaveImagesMinKB: norm.SaveImagesMinKB,
 	}
 	handler := s.handler
 	running := s.running
@@ -493,7 +502,7 @@ func (s *Service) Configure(cfg Config) error {
 			return err
 		}
 		handler.SetMirrorJSCookies(norm.MirrorJSCookies)
-		handler.SetSaveImages(norm.SaveImages, saveImagesDir)
+		handler.SetSaveImages(norm.SaveImages, saveImagesDir, norm.SaveImagesMinKB)
 	} else if err := proxy.ValidateEgress(lpCfg); err != nil && norm.EgressMode == lpconfig.EgressModeProxy {
 		return err
 	}
@@ -508,6 +517,7 @@ func (s *Service) Configure(cfg Config) error {
 	s.cfg.LogPath = norm.LogPath
 	s.cfg.SaveImages = norm.SaveImages
 	s.cfg.SaveImagesDir = norm.SaveImagesDir
+	s.cfg.SaveImagesMinKB = norm.SaveImagesMinKB
 	s.cfg.ReadOnly = norm.ReadOnly
 	s.cfg.NoJSHook = norm.NoJSHook
 	s.cfg.Insecure = norm.Insecure
