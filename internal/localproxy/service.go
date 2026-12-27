@@ -299,7 +299,7 @@ func (s *Service) State() State {
 		logPath = filepath.Join(s.cfg.DataDir, logPath)
 	}
 	saveImages := s.cfg.SaveImages
-	saveImagesDir := s.resolveSaveImagesDirLocked(s.cfg.SaveImagesDir, s.cfg.DataDir)
+	saveImagesDir := s.cfg.SaveImagesDir
 	sitesFile := s.sitesFile
 	lastErr := s.lastError
 	localBase := s.reg.LocalBase()

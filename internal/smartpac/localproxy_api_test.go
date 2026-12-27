@@ -95,6 +95,9 @@ func TestLocalProxyAPISecurity(t *testing.T) {
 
 func TestLocalProxyAPILifecycleSitesCookiesAndEgress(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("AppData", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("HOME", dir)
 	cfgPath := filepath.Join(dir, "config.json")
 	cfg := config.Default()
 	cfg.PACFile = filepath.Join(dir, "proxy.pac.txt")
@@ -207,7 +210,11 @@ func TestLocalProxyAPILifecycleSitesCookiesAndEgress(t *testing.T) {
 	if len(reloaded2.LocalProxy.Sites) != 0 {
 		t.Fatalf("expected site removed from config.json, got %+v", reloaded2.LocalProxy.Sites)
 	}
-	rawSites, err := os.ReadFile(filepath.Join(dir, ".localproxy-sites.json"))
+	udir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSites, err := os.ReadFile(filepath.Join(udir, "smartpac", ".localproxy-sites.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

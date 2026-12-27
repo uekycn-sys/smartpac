@@ -1919,25 +1919,10 @@ func (s *Service) handleAPISysProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) localProxyDataDirLocked() string {
-	var rawDir string
-	if s.configPath != "" {
-		rawDir = filepath.Dir(s.configPath)
-	} else if s.cfg != nil && strings.TrimSpace(s.cfg.DataFile) != "" {
-		rawDir = filepath.Dir(s.cfg.DataFile)
+	if udir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(udir) != "" {
+		return filepath.Join(udir, "smartpac")
 	}
-	if rawDir == "" || rawDir == "." {
-		if abs, err := filepath.Abs("."); err == nil {
-			return abs
-		}
-		if udir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(udir) != "" {
-			return filepath.Join(udir, "smartpac")
-		}
-		return "."
-	}
-	if abs, err := filepath.Abs(rawDir); err == nil {
-		return abs
-	}
-	return rawDir
+	return "."
 }
 
 func (s *Service) buildLocalProxyConfigLocked() localproxy.Config {
