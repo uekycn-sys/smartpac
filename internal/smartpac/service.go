@@ -4,11 +4,14 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +23,7 @@ import (
 	"github.com/uekycn-sys/smartpac/internal/inbound"
 	"github.com/uekycn-sys/smartpac/internal/inbound/httpproxy"
 	"github.com/uekycn-sys/smartpac/internal/inbound/mixed"
+	"github.com/uekycn-sys/smartpac/internal/localproxy"
 	"github.com/uekycn-sys/smartpac/internal/outbound"
 	"github.com/uekycn-sys/smartpac/internal/outbound/direct"
 	"github.com/uekycn-sys/smartpac/internal/outbound/vless"
@@ -46,6 +50,7 @@ type StateSnapshot struct {
 	AutoSelect *outbound.AutoSelectStatus `json:"autoSelect,omitempty"`
 	Outbounds  []outbound.NodeInfo        `json:"outbounds"`
 	CFIP       *cfip.Snapshot             `json:"cfip,omitempty"`
+	LocalProxy *localproxy.State          `json:"localProxy,omitempty"`
 	Domains    []DomainRow                `json:"domains"`
 }
 
@@ -134,6 +139,7 @@ type Service struct {
 	directDial          *net.Dialer
 	proxyHandlr         *httpproxy.Handler
 	mixedSrv            *mixed.Server
+	localProxy          *localproxy.Service
 }
 
 // NewService constructs a Smart PAC Service.
@@ -165,6 +171,11 @@ func NewService(cfg *config.Config, mgr *outbound.Manager) *Service {
 	s.proxyHandlr = httpproxy.NewHandler(s.DialRouting, auth)
 	s.mixedSrv = mixed.New(listenAddr, s.DialRouting, cfg.AuthUsername, cfg.AuthPassword, s)
 	s.mixedSrv.SetPacketDialer(s.DialPacketRouting)
+	if lp, err := localproxy.New(s.buildLocalProxyConfigLocked()); err != nil {
+		log.Printf("[smartpac] warning: failed to initialize localproxy plugin: %v", err)
+	} else {
+		s.localProxy = lp
+	}
 	return s
 }
 
@@ -183,7 +194,19 @@ func (s *Service) SetCFIPManager(m *cfip.Manager) {
 func (s *Service) SetConfigPath(path string) {
 	s.mu.Lock()
 	s.configPath = path
+	lp := s.localProxy
+	lpCfg := s.buildLocalProxyConfigLocked()
 	s.mu.Unlock()
+
+	if lp != nil && !lp.State().Running {
+		if newLP, err := localproxy.New(lpCfg); err == nil {
+			s.mu.Lock()
+			if s.localProxy == lp && !lp.State().Running {
+				s.localProxy = newLP
+			}
+			s.mu.Unlock()
+		}
+	}
 }
 
 // SetAutostartManager attaches an OS silent autostart manager.
@@ -472,6 +495,18 @@ func (c *smartPacketConn) Close() error {
 func (s *Service) Start(ctx context.Context) error {
 	_, _ = s.RebuildPACNow()
 
+	s.mu.Lock()
+	lp := s.localProxy
+	lpEnabled := s.cfg.LocalProxyEnabled()
+	lpCfg := s.buildLocalProxyConfigLocked()
+	s.mu.Unlock()
+	if lpEnabled && lp != nil {
+		_ = lp.Configure(lpCfg)
+		if err := lp.Start(); err != nil {
+			log.Printf("[smartpac] localproxy start failed (isolated from main proxy): %v", err)
+		}
+	}
+
 	s.RunPeriodicRecheckScan()
 	go s.recheckLoop()
 
@@ -500,6 +535,12 @@ func (s *Service) Close() error {
 		_ = s.writeStoreBytes(data)
 	}
 
+	s.mu.Lock()
+	lp := s.localProxy
+	s.mu.Unlock()
+	if lp != nil {
+		_ = lp.Stop()
+	}
 	s.proxyHandlr.Close()
 	return s.mixedSrv.Close()
 }
@@ -614,6 +655,18 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleAPIAutostart(w, r)
 	case "/api/sysproxy":
 		s.handleAPISysProxy(w, r)
+	case "/api/localproxy/state":
+		s.handleAPILocalProxyState(w, r)
+	case "/api/localproxy/toggle":
+		s.handleAPILocalProxyToggle(w, r)
+	case "/api/localproxy/egress":
+		s.handleAPILocalProxyEgress(w, r)
+	case "/api/localproxy/sites":
+		s.handleAPILocalProxySites(w, r)
+	case "/api/localproxy/cookies/import":
+		s.handleAPILocalProxyCookiesImport(w, r)
+	case "/api/localproxy/cookies/reset":
+		s.handleAPILocalProxyCookiesReset(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -1526,6 +1579,7 @@ func (s *Service) GetStateSnapshot() StateSnapshot {
 	cfMgr := s.cfipMgr
 	asMgr := s.autostartMgr
 	spMgr := s.sysProxyMgr
+	lp := s.localProxy
 	settingsPayload := s.buildSettingsPayloadLocked()
 	cfgPath := s.configPath
 	listenAddr := s.cfg.EffectiveListen()
@@ -1560,6 +1614,11 @@ func (s *Service) GetStateSnapshot() StateSnapshot {
 		st := spMgr.Status()
 		spStatus = &st
 	}
+	var lpState *localproxy.State
+	if lp != nil {
+		st := lp.State()
+		lpState = &st
+	}
 
 	return StateSnapshot{
 		Summary: StateSummary{
@@ -1582,6 +1641,7 @@ func (s *Service) GetStateSnapshot() StateSnapshot {
 		AutoSelect: autoStatus,
 		Outbounds:  nodes,
 		CFIP:       cfSnap,
+		LocalProxy: lpState,
 		Domains:    rows,
 	}
 }
@@ -1858,6 +1918,444 @@ func (s *Service) handleAPISysProxy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sysproxy": st})
 }
 
+func (s *Service) localProxyDataDirLocked() string {
+	var rawDir string
+	if s.configPath != "" {
+		rawDir = filepath.Dir(s.configPath)
+	} else if s.cfg != nil && strings.TrimSpace(s.cfg.DataFile) != "" {
+		rawDir = filepath.Dir(s.cfg.DataFile)
+	}
+	if rawDir == "" || rawDir == "." {
+		if abs, err := filepath.Abs("."); err == nil {
+			return abs
+		}
+		if udir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(udir) != "" {
+			return filepath.Join(udir, "smartpac")
+		}
+		return "."
+	}
+	if abs, err := filepath.Abs(rawDir); err == nil {
+		return abs
+	}
+	return rawDir
+}
+
+func (s *Service) buildLocalProxyConfigLocked() localproxy.Config {
+	var lp *config.LocalProxyConfig
+	if s.cfg != nil {
+		lp = s.cfg.LocalProxy
+	}
+	if lp == nil {
+		lp = &config.LocalProxyConfig{}
+	}
+	listen := strings.TrimSpace(lp.Listen)
+	if listen == "" {
+		listen = "127.0.0.1:8080"
+	}
+	egressMode := strings.ToLower(strings.TrimSpace(lp.EgressMode))
+	if egressMode != "proxy" {
+		egressMode = "direct"
+	}
+	fp := strings.TrimSpace(lp.Fingerprint)
+	if fp == "" {
+		fp = "chrome"
+	}
+	var dialFn func(ctx context.Context, network, address string) (net.Conn, error)
+	if s.outbounds != nil {
+		dialFn = s.outbounds.DialContext
+	}
+	return localproxy.Config{
+		Listen:          listen,
+		DataDir:         s.localProxyDataDirLocked(),
+		EgressMode:      egressMode,
+		ProxyURL:        strings.TrimSpace(lp.ProxyURL),
+		MirrorJSCookies: s.cfg.LocalProxyMirrorJSCookies(),
+		Fingerprint:     fp,
+		LogPath:         strings.TrimSpace(lp.LogPath),
+		Sites:           append([]string(nil), lp.Sites...),
+		DialContext:     dialFn,
+	}
+}
+
+func (s *Service) getLocalProxy() *localproxy.Service {
+	s.mu.Lock()
+	lp := s.localProxy
+	s.mu.Unlock()
+	return lp
+}
+
+func (s *Service) localProxyEnabled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.LocalProxyEnabled()
+}
+
+func (s *Service) ensureLocalProxyConfigLocked() *config.LocalProxyConfig {
+	if s.cfg.LocalProxy == nil {
+		s.cfg.LocalProxy = &config.LocalProxyConfig{}
+	}
+	return s.cfg.LocalProxy
+}
+
+func (s *Service) persistLocalProxyConfig(nextCfg localproxy.Config, enabled bool) error {
+	s.mu.Lock()
+	lpCfg := s.ensureLocalProxyConfigLocked()
+	en := enabled
+	mirror := nextCfg.MirrorJSCookies
+	lpCfg.Enabled = &en
+	lpCfg.Listen = nextCfg.Listen
+	lpCfg.EgressMode = nextCfg.EgressMode
+	lpCfg.ProxyURL = nextCfg.ProxyURL
+	lpCfg.MirrorJSCookies = &mirror
+	lpCfg.Fingerprint = nextCfg.Fingerprint
+	lpCfg.LogPath = nextCfg.LogPath
+	cfgPath := s.configPath
+	var saveErr error
+	if cfgPath != "" {
+		saveErr = s.cfg.Save(cfgPath)
+	}
+	s.mu.Unlock()
+	return saveErr
+}
+
+func (s *Service) syncLocalProxySitesConfig(lp *localproxy.Service) {
+	if lp == nil {
+		return
+	}
+	st := lp.State()
+	origins := make([]string, 0, len(st.Sites))
+	for _, site := range st.Sites {
+		origins = append(origins, site.Origin)
+	}
+	s.mu.Lock()
+	lpCfg := s.ensureLocalProxyConfigLocked()
+	lpCfg.Sites = origins
+	cfgPath := s.configPath
+	var saveErr error
+	if cfgPath != "" {
+		saveErr = s.cfg.Save(cfgPath)
+	}
+	s.mu.Unlock()
+	if saveErr != nil {
+		log.Printf("[smartpac] warning: failed to save config %s: %v", cfgPath, saveErr)
+	}
+}
+
+func (s *Service) prepareLocalProxyUpdate(listen, egressMode, proxyURL *string, mirrorJS *bool, fingerprint, logPath *string) (localproxy.Config, error) {
+	s.mu.Lock()
+	cfg := s.buildLocalProxyConfigLocked()
+	s.mu.Unlock()
+
+	if listen != nil {
+		trimmed := strings.TrimSpace(*listen)
+		if err := validateListenAddr("localProxy.listen", trimmed); err != nil {
+			return localproxy.Config{}, err
+		}
+		cfg.Listen = trimmed
+	}
+	if egressMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*egressMode))
+		if mode != "direct" && mode != "proxy" {
+			return localproxy.Config{}, fmt.Errorf("egressMode 必须为 direct 或 proxy")
+		}
+		cfg.EgressMode = mode
+	}
+	if proxyURL != nil {
+		trimmed := strings.TrimSpace(*proxyURL)
+		if trimmed != "" {
+			pu, err := url.Parse(trimmed)
+			if err != nil || pu.Host == "" {
+				return localproxy.Config{}, fmt.Errorf("proxyURL 格式无效")
+			}
+			switch strings.ToLower(pu.Scheme) {
+			case "http", "https", "socks5", "socks5h":
+			default:
+				return localproxy.Config{}, fmt.Errorf("proxyURL 仅支持 http/https/socks5/socks5h")
+			}
+		}
+		cfg.ProxyURL = trimmed
+	}
+	if mirrorJS != nil {
+		cfg.MirrorJSCookies = *mirrorJS
+	}
+	if fingerprint != nil {
+		fp := strings.ToLower(strings.TrimSpace(*fingerprint))
+		if fp == "" {
+			fp = "chrome"
+		}
+		if fp != "chrome" && fp != "off" {
+			return localproxy.Config{}, fmt.Errorf("fingerprint 必须为 chrome 或 off")
+		}
+		cfg.Fingerprint = fp
+	}
+	if logPath != nil {
+		cfg.LogPath = strings.TrimSpace(*logPath)
+	}
+	return cfg, nil
+}
+
+func (s *Service) handleAPILocalProxyState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	lp := s.getLocalProxy()
+	if lp == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "LocalProxy 插件未初始化"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"enabled":    s.localProxyEnabled(),
+		"localProxy": lp.State(),
+	})
+}
+
+func (s *Service) handleAPILocalProxyToggle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	lp := s.getLocalProxy()
+	if lp == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "LocalProxy 插件未初始化"})
+		return
+	}
+	var body struct {
+		Enabled         bool    `json:"enabled"`
+		Listen          *string `json:"listen,omitempty"`
+		EgressMode      *string `json:"egressMode,omitempty"`
+		ProxyURL        *string `json:"proxyURL,omitempty"`
+		MirrorJSCookies *bool   `json:"mirrorJSCookies,omitempty"`
+		Fingerprint     *string `json:"fingerprint,omitempty"`
+		LogPath         *string `json:"logPath,omitempty"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	if !body.Enabled {
+		if err := lp.Stop(); err != nil {
+			log.Printf("[smartpac] localproxy stop warning: %v", err)
+		}
+		s.mu.Lock()
+		lpCfg := s.ensureLocalProxyConfigLocked()
+		disabled := false
+		lpCfg.Enabled = &disabled
+		cfgPath := s.configPath
+		var saveErr error
+		if cfgPath != "" {
+			saveErr = s.cfg.Save(cfgPath)
+		}
+		s.mu.Unlock()
+		if saveErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "保存配置失败: " + saveErr.Error(), "enabled": false, "localProxy": lp.State()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": false, "localProxy": lp.State()})
+		return
+	}
+
+	nextCfg, err := s.prepareLocalProxyUpdate(body.Listen, body.EgressMode, body.ProxyURL, body.MirrorJSCookies, body.Fingerprint, body.LogPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "enabled": s.localProxyEnabled(), "localProxy": lp.State()})
+		return
+	}
+	s.mu.Lock()
+	prevCfg := s.buildLocalProxyConfigLocked()
+	s.mu.Unlock()
+	prevRunning := lp.State().Running
+	if err := lp.Configure(nextCfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "enabled": prevRunning, "localProxy": lp.State()})
+		return
+	}
+	if prevRunning && (prevCfg.Listen != nextCfg.Listen || prevCfg.LogPath != nextCfg.LogPath) {
+		_ = lp.Stop()
+	}
+	if err := lp.Start(); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "enabled": false, "localProxy": lp.State()})
+		return
+	}
+	if err := s.persistLocalProxyConfig(nextCfg, true); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "保存配置失败: " + err.Error(), "enabled": true, "localProxy": lp.State()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": true, "localProxy": lp.State()})
+}
+
+func (s *Service) handleAPILocalProxyEgress(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	lp := s.getLocalProxy()
+	if lp == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "LocalProxy 插件未初始化"})
+		return
+	}
+	var body struct {
+		Listen          *string `json:"listen,omitempty"`
+		EgressMode      *string `json:"egressMode,omitempty"`
+		ProxyURL        *string `json:"proxyURL,omitempty"`
+		MirrorJSCookies *bool   `json:"mirrorJSCookies,omitempty"`
+		Fingerprint     *string `json:"fingerprint,omitempty"`
+		LogPath         *string `json:"logPath,omitempty"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	nextCfg, err := s.prepareLocalProxyUpdate(body.Listen, body.EgressMode, body.ProxyURL, body.MirrorJSCookies, body.Fingerprint, body.LogPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "localProxy": lp.State()})
+		return
+	}
+	s.mu.Lock()
+	prevCfg := s.buildLocalProxyConfigLocked()
+	curEnabled := s.cfg.LocalProxyEnabled()
+	s.mu.Unlock()
+
+	prevRunning := lp.State().Running
+	needRestart := prevRunning && (prevCfg.Listen != nextCfg.Listen || prevCfg.LogPath != nextCfg.LogPath)
+	if err := lp.Configure(nextCfg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "localProxy": lp.State()})
+		return
+	}
+	if needRestart {
+		_ = lp.Stop()
+		if err := lp.Start(); err != nil {
+			_ = s.persistLocalProxyConfig(nextCfg, false)
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "enabled": false, "localProxy": lp.State()})
+			return
+		}
+	}
+	persistEnabled := prevRunning || curEnabled
+	if err := s.persistLocalProxyConfig(nextCfg, persistEnabled); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "保存配置失败: " + err.Error(), "localProxy": lp.State()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"restarted":  needRestart,
+		"enabled":    persistEnabled,
+		"localProxy": lp.State(),
+	})
+}
+
+func (s *Service) handleAPILocalProxySites(w http.ResponseWriter, r *http.Request) {
+	lp := s.getLocalProxy()
+	if lp == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "LocalProxy 插件未初始化"})
+		return
+	}
+	switch r.Method {
+	case http.MethodPost:
+		var body struct {
+			Origin string `json:"origin"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		site, err := lp.AddSite(body.Origin)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.syncLocalProxySitesConfig(lp)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "site": site, "localProxy": lp.State()})
+	case http.MethodDelete:
+		var body struct {
+			ID string `json:"id"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		id := strings.TrimSpace(body.ID)
+		if id == "" {
+			id = strings.TrimSpace(r.URL.Query().Get("id"))
+		}
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少站点 id"})
+			return
+		}
+		if err := lp.RemoveSite(id); err != nil {
+			status := http.StatusInternalServerError
+			if strings.Contains(err.Error(), "not found") {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]string{"error": err.Error()})
+			return
+		}
+		s.syncLocalProxySitesConfig(lp)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "localProxy": lp.State()})
+	default:
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Service) handleAPILocalProxyCookiesImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	lp := s.getLocalProxy()
+	if lp == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "LocalProxy 插件未初始化"})
+		return
+	}
+	var body struct {
+		Origin string `json:"origin"`
+		Raw    string `json:"raw"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	names, err := lp.ImportCookies(body.Origin, body.Raw)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"origin":      strings.TrimSpace(body.Origin),
+		"cookieNames": names,
+		"cookieCount": len(names),
+		"localProxy":  lp.State(),
+	})
+}
+
+func (s *Service) handleAPILocalProxyCookiesReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	lp := s.getLocalProxy()
+	if lp == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "LocalProxy 插件未初始化"})
+		return
+	}
+	var body struct {
+		Origin string `json:"origin"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := lp.ResetCookies(body.Origin); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"origin":     strings.TrimSpace(body.Origin),
+		"localProxy": lp.State(),
+	})
+}
+
 func readJSONBody(r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(nil, r.Body, 64*1024)
 	defer r.Body.Close()
@@ -1898,6 +2396,18 @@ func (s *Service) validateLocalSecurity(w http.ResponseWriter, r *http.Request) 
 		if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
 			if !isSameOriginHeader(referer, reqHost) {
 				http.Error(w, "Forbidden: cross-origin referer rejected", http.StatusForbidden)
+				return false
+			}
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/localproxy/") {
+			mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || !strings.EqualFold(mediaType, "application/json") {
+				writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type 必须为 application/json"})
+				return false
+			}
+			origin := strings.TrimSpace(r.Header.Get("Origin"))
+			if origin == "" || !isSameOriginHeader(origin, reqHost) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "写操作必须携带同源 Origin 请求头"})
 				return false
 			}
 		}

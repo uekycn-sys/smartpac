@@ -33,6 +33,18 @@ type AutoSelectConfig struct {
 	ProbeTarget          string `json:"probeTarget,omitempty"`
 }
 
+// LocalProxyConfig controls the embedded, opt-in LocalProxy plugin.
+type LocalProxyConfig struct {
+	Enabled         *bool    `json:"enabled,omitempty"`
+	Listen          string   `json:"listen,omitempty"`
+	EgressMode      string   `json:"egressMode,omitempty"`
+	ProxyURL        string   `json:"proxyURL,omitempty"`
+	MirrorJSCookies *bool    `json:"mirrorJSCookies,omitempty"`
+	Fingerprint     string   `json:"fingerprint,omitempty"`
+	LogPath         string   `json:"logPath,omitempty"`
+	Sites           []string `json:"sites,omitempty"`
+}
+
 // Config holds the runtime configuration for smartpac.
 type Config struct {
 	ProxyListen              string            `json:"proxyListen"`
@@ -59,6 +71,7 @@ type Config struct {
 	AuthPassword             string            `json:"authPassword,omitempty"`
 	CFOptimize               *CFOptimizeConfig `json:"cfOptimize,omitempty"`
 	AutoSelect               *AutoSelectConfig `json:"autoSelect,omitempty"`
+	LocalProxy               *LocalProxyConfig `json:"localProxy,omitempty"`
 }
 
 // CFOptimizeEnabled reports whether Cloudflare optimal IP selection is enabled (defaults to true).
@@ -83,6 +96,22 @@ func (c *Config) AutoSelectEnabled() bool {
 		return true
 	}
 	return *c.AutoSelect.Enabled
+}
+
+// LocalProxyEnabled reports whether the embedded LocalProxy plugin is enabled (defaults to false).
+func (c *Config) LocalProxyEnabled() bool {
+	if c == nil || c.LocalProxy == nil || c.LocalProxy.Enabled == nil {
+		return false
+	}
+	return *c.LocalProxy.Enabled
+}
+
+// LocalProxyMirrorJSCookies reports whether non-HttpOnly cookies are mirrored to JS (defaults to true).
+func (c *Config) LocalProxyMirrorJSCookies() bool {
+	if c == nil || c.LocalProxy == nil || c.LocalProxy.MirrorJSCookies == nil {
+		return true
+	}
+	return *c.LocalProxy.MirrorJSCookies
 }
 
 // Default returns a Config populated with sensible defaults.
@@ -387,6 +416,25 @@ func (c *Config) normalizeDefaults() {
 	if strings.TrimSpace(c.AutoSelect.ProbeTarget) == "" {
 		c.AutoSelect.ProbeTarget = "https://www.gstatic.com/generate_204"
 	}
+	if c.LocalProxy == nil {
+		c.LocalProxy = &LocalProxyConfig{}
+	}
+	c.LocalProxy.Listen = strings.TrimSpace(c.LocalProxy.Listen)
+	if c.LocalProxy.Listen == "" {
+		c.LocalProxy.Listen = "127.0.0.1:8080"
+	}
+	switch strings.ToLower(strings.TrimSpace(c.LocalProxy.EgressMode)) {
+	case "proxy":
+		c.LocalProxy.EgressMode = "proxy"
+	default:
+		c.LocalProxy.EgressMode = "direct"
+	}
+	c.LocalProxy.ProxyURL = strings.TrimSpace(c.LocalProxy.ProxyURL)
+	c.LocalProxy.Fingerprint = strings.TrimSpace(c.LocalProxy.Fingerprint)
+	if c.LocalProxy.Fingerprint == "" {
+		c.LocalProxy.Fingerprint = "chrome"
+	}
+	c.LocalProxy.LogPath = strings.TrimSpace(c.LocalProxy.LogPath)
 }
 
 func (c *Config) applyEnv() {

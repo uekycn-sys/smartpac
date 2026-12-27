@@ -269,7 +269,7 @@
   .btn-sm { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
   .btn-xs { padding: 2px 8px; font-size: 11.5px; border-radius: 6px; }
 
-  input[type="text"], input[type="number"], input[type="password"], input[type="search"], textarea {
+  input[type="text"], input[type="number"], input[type="password"], input[type="search"], select, textarea {
     width: 100%;
     padding: 8px 11px;
     border-radius: 8px;
@@ -281,7 +281,7 @@
     outline: none;
     transition: border-color .15s;
   }
-  input:focus, textarea:focus { border-color: var(--blue); }
+  input:focus, select:focus, textarea:focus { border-color: var(--blue); }
   textarea { resize: vertical; min-height: 70px; font-family: var(--mono); font-size: 12px; }
 
   /* Badges & Chips */
@@ -499,6 +499,7 @@
   <nav class="nav-tabs" role="tablist">
     <button class="tab-btn active" data-tab="proxy">代理与优选 IP</button>
     <button class="tab-btn" data-tab="rules">智能分流规则</button>
+    <button class="tab-btn" data-tab="localproxy">LocalProxy 插件</button>
     <button class="tab-btn" data-tab="settings">系统与配置</button>
   </nav>
 
@@ -800,6 +801,134 @@
       </div>
     </div>
   </section>
+
+  <!-- TAB 4: LocalProxy Plugin -->
+  <section id="tab-localproxy" class="hidden">
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">LocalProxy 插件 <span class="badge b-slate" id="lpStatusBadge">已停止</span></h2>
+          <div class="panel-sub">进程内按需启停；仅通过本控制台管理（无 /__open、无浏览器扩展、无自签根 CA）</div>
+        </div>
+        <div class="row-actions">
+          <button class="btn btn-sm" id="lpRefreshBtn">刷新状态</button>
+          <label class="quick-switch" title="启动或停止 LocalProxy 插件监听">
+            <span class="switch">
+              <input type="checkbox" id="lpToggleEnabled">
+              <span class="slider"></span>
+            </span>
+            <span>启用插件</span>
+          </label>
+        </div>
+      </div>
+
+      <div id="lpErrorBanner" class="cf-banner hidden" style="border-color:rgba(239,68,68,.55);background:rgba(239,68,68,.08)"></div>
+
+      <div class="settings-grid">
+        <div class="field">
+          <label for="lpListen">监听地址 (修改后若正在运行会自动平滑重启)</label>
+          <input type="text" id="lpListen" placeholder="127.0.0.1:8080">
+        </div>
+        <div class="field">
+          <label for="lpEgressMode">出口模式 (禁止读取环境变量与系统 PAC)</label>
+          <select id="lpEgressMode">
+            <option value="direct">直连 (direct)</option>
+            <option value="proxy">走代理 (proxy — 优先复用 SmartPAC 出站)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="lpProxyURL">可选上游 Proxy URL (proxy 模式且无出站回调时使用)</label>
+          <input type="text" id="lpProxyURL" placeholder="例如 socks5://127.0.0.1:1080 或留空">
+        </div>
+        <div class="field">
+          <label for="lpFingerprint">TLS 指纹 Profile</label>
+          <select id="lpFingerprint">
+            <option value="chrome">chrome</option>
+            <option value="off">off</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="lpLogPath">可选脱敏审计日志路径 (相对数据目录或绝对路径)</label>
+          <input type="text" id="lpLogPath" placeholder="留空关闭，例如 localproxy-audit.jsonl">
+        </div>
+        <div class="field">
+          <label>JS Cookie 镜像</label>
+          <label style="display:flex;align-items:center;gap:8px;color:var(--text);cursor:pointer;padding:8px 0">
+            <input type="checkbox" id="lpMirrorJSCookies" style="width:auto"> 镜像非 HttpOnly Cookie 到浏览器
+          </label>
+        </div>
+      </div>
+
+      <div class="toolbar" style="margin-top:12px;margin-bottom:0">
+        <div class="muted mono" style="font-size:12px" id="lpMetaInfo">映射持久化: -</div>
+        <div class="row-actions">
+          <button class="btn btn-sm" id="lpResetFormBtn">恢复当前值</button>
+          <button class="btn btn-primary btn-sm" id="lpSaveEgressBtn">应用 / 热切换配置</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">已注册站点映射</h2>
+          <div class="panel-sub">仅允许 http:// 或 https:// 公网 origin，拒绝回环与私网/内网 IP</div>
+        </div>
+        <div class="row-actions">
+          <button class="btn btn-sm btn-danger" id="lpResetAllCookiesBtn">清空全部站点 Cookie</button>
+        </div>
+      </div>
+
+      <div class="add-box" style="margin-top:0;margin-bottom:12px">
+        <input type="text" id="lpNewSiteOrigin" placeholder="输入站点 origin，例如 https://example.com" style="flex:1;min-width:240px">
+        <button class="btn btn-primary" id="lpAddSiteBtn">注册站点</button>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>原始 Origin</th>
+              <th>本地映射链接</th>
+              <th>已存 Cookie (仅名称)</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="lpSitesTableBody">
+            <tr><td colspan="4" class="muted">暂无注册站点</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">手动导入 Cookie</h2>
+          <div class="panel-sub">粘贴原始 <code>name=value; ...</code>（自动剥离 <code>Cookie:</code> 前缀与换行，支持值含 <code>=</code>）；严禁回显或记录明文值</div>
+        </div>
+      </div>
+      <div class="settings-grid" style="margin-bottom:10px">
+        <div class="field">
+          <label for="lpCookieOriginSelect">选择已注册站点</label>
+          <select id="lpCookieOriginSelect">
+            <option value="">请先注册站点...</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="lpCookieOriginInput">或手动指定目标 Origin</label>
+          <input type="text" id="lpCookieOriginInput" placeholder="https://example.com">
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:10px">
+        <label for="lpCookieRaw">原始 Cookie 内容（导入成功后自动清空输入框）</label>
+        <textarea id="lpCookieRaw" placeholder="Cookie: sid=xxx; token=a=b=="></textarea>
+      </div>
+      <div class="row-actions">
+        <button class="btn btn-primary" id="lpImportCookiesBtn">导入 Cookie</button>
+      </div>
+    </div>
+  </section>
 </main>
 
 <div id="toast"></div>
@@ -812,6 +941,9 @@ let cfFilter = 'all';
 let domainFilter = 'all';
 let settingsDirty = false;
 let settingsLoadedOnce = false;
+let lpDirty = false;
+let lpLoadedOnce = false;
+let lpState = null;
 
 function showToast(msg) {
   const el = document.getElementById('toast');
@@ -835,9 +967,9 @@ function fmtTime(v) {
   return isNaN(d.getTime()) ? '-' : d.toLocaleString();
 }
 
-async function api(url, body) {
+async function apiReq(method, url, body) {
   const res = await fetch(url, {
-    method: 'POST',
+    method,
     headers: {
       'Content-Type': 'application/json',
       'X-SmartPAC-Request': '1'
@@ -845,17 +977,37 @@ async function api(url, body) {
     body: JSON.stringify(body || {})
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || '请求失败');
+  if (!res.ok) {
+    const err = new Error(data.error || '请求失败');
+    err.data = data;
+    throw err;
+  }
   return data;
+}
+
+function api(url, body) {
+  return apiReq('POST', url, body);
+}
+
+function safeHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    return (u.protocol === 'http:' || u.protocol === 'https:') ? u.href : '#';
+  } catch {
+    return '#';
+  }
 }
 
 function switchTab(tabName) {
   document.querySelectorAll('.tab-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.tab === tabName);
   });
-  ['proxy', 'rules', 'settings'].forEach(name => {
+  ['proxy', 'rules', 'localproxy', 'settings'].forEach(name => {
     document.getElementById('tab-' + name).classList.toggle('hidden', name !== tabName);
   });
+  if (tabName === 'localproxy') {
+    fetchLocalProxyState();
+  }
 }
 
 function geminiBadgeHTML(c) {
@@ -1352,6 +1504,10 @@ async function refresh(forceSettings = false) {
     renderNodes();
     renderCFIP();
     renderRules();
+    if (currentState.localProxy) {
+      lpState = currentState.localProxy;
+      renderLocalProxy(forceSettings);
+    }
     if (!settingsLoadedOnce || forceSettings) {
       populateSettingsForm(true);
     }
@@ -1572,6 +1728,220 @@ document.getElementById('saveSettingsBtn').addEventListener('click', saveSetting
 document.getElementById('resetSettingsBtn').addEventListener('click', () => {
   populateSettingsForm(true);
   showToast('已恢复为当前已保存配置');
+});
+
+function populateLocalProxyForm(force = false) {
+  if (!lpState) return;
+  if (lpDirty && !force) return;
+  document.getElementById('lpListen').value = lpState.listen || '127.0.0.1:8080';
+  document.getElementById('lpEgressMode').value = lpState.egressMode === 'proxy' ? 'proxy' : 'direct';
+  document.getElementById('lpProxyURL').value = lpState.proxyURL || '';
+  document.getElementById('lpFingerprint').value = lpState.fingerprint === 'off' ? 'off' : 'chrome';
+  document.getElementById('lpLogPath').value = lpState.logPath || '';
+  document.getElementById('lpMirrorJSCookies').checked = lpState.mirrorJSCookies !== false;
+  lpDirty = false;
+  lpLoadedOnce = true;
+}
+
+function collectLocalProxyForm() {
+  return {
+    listen: document.getElementById('lpListen').value.trim(),
+    egressMode: document.getElementById('lpEgressMode').value,
+    proxyURL: document.getElementById('lpProxyURL').value.trim(),
+    fingerprint: document.getElementById('lpFingerprint').value,
+    logPath: document.getElementById('lpLogPath').value.trim(),
+    mirrorJSCookies: document.getElementById('lpMirrorJSCookies').checked
+  };
+}
+
+function renderLocalProxy(forceForm = false) {
+  if (!lpState) return;
+  const badge = document.getElementById('lpStatusBadge');
+  const toggle = document.getElementById('lpToggleEnabled');
+  const errBanner = document.getElementById('lpErrorBanner');
+  toggle.checked = !!lpState.running;
+
+  if (lpState.lastError) {
+    badge.className = 'badge b-red';
+    badge.textContent = lpState.running ? '运行中(有告警)' : '启动异常';
+    errBanner.classList.remove('hidden');
+    errBanner.innerHTML = '<div class="cf-banner-left"><span class="badge b-red">插件错误</span><span>' + esc(lpState.lastError) + '</span></div>';
+  } else if (lpState.running) {
+    badge.className = 'badge b-green';
+    badge.textContent = '运行中';
+    errBanner.classList.add('hidden');
+  } else {
+    badge.className = 'badge b-slate';
+    badge.textContent = '已停止';
+    errBanner.classList.add('hidden');
+  }
+
+  const dialHint = lpState.hasDialCallback ? ' · 已注入 SmartPAC 出站回调' : '';
+  document.getElementById('lpMetaInfo').textContent =
+    '当前出口: ' + (lpState.egressMode || 'direct') + dialHint + ' · 映射文件: ' + (lpState.sitesFile || '-');
+
+  if (!lpLoadedOnce || forceForm) {
+    populateLocalProxyForm(true);
+  }
+
+  const sites = lpState.sites || [];
+  const tbody = document.getElementById('lpSitesTableBody');
+  const selectEl = document.getElementById('lpCookieOriginSelect');
+  const prevSel = selectEl.value;
+
+  if (sites.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" class="muted">暂无注册站点，请在上方输入 http:// 或 https:// origin 注册</td></tr>';
+    selectEl.innerHTML = '<option value="">请先注册站点...</option>';
+  } else {
+    tbody.innerHTML = sites.map(s => {
+      const names = (s.cookieNames || []).map(n => '<span class="badge b-teal mono">' + esc(n) + '</span>').join(' ');
+      const cookieCell = s.cookieCount > 0 ? names : '<span class="muted">无</span>';
+      const href = esc(safeHttpUrl(s.localOrigin));
+      return '<tr>' +
+        '<td class="mono"><strong>' + esc(s.origin) + '</strong></td>' +
+        '<td class="mono"><a href="' + href + '" target="_blank" rel="noopener noreferrer" style="color:#60a5fa">' + esc(s.localOrigin) + '</a></td>' +
+        '<td>' + cookieCell + '</td>' +
+        '<td><div class="row-actions">' +
+          '<button class="btn btn-xs" data-lp-action="pick-cookie" data-origin="' + esc(s.origin) + '">导入 Cookie</button>' +
+          '<button class="btn btn-xs" data-lp-action="reset-cookie" data-origin="' + esc(s.origin) + '">清空 Cookie</button>' +
+          '<button class="btn btn-xs btn-danger" data-lp-action="remove-site" data-id="' + esc(s.id) + '" data-origin="' + esc(s.origin) + '">删除</button>' +
+        '</div></td>' +
+      '</tr>';
+    }).join('');
+    selectEl.innerHTML = sites.map(s => '<option value="' + esc(s.origin) + '">' + esc(s.origin) + '</option>').join('');
+    if (prevSel && sites.some(s => s.origin === prevSel)) {
+      selectEl.value = prevSel;
+    }
+  }
+}
+
+async function fetchLocalProxyState(forceForm = false) {
+  try {
+    const res = await fetch('/api/localproxy/state');
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '读取状态失败');
+    lpState = data.localProxy;
+    renderLocalProxy(forceForm);
+  } catch (e) {
+    showToast('获取 LocalProxy 状态失败: ' + e.message);
+  }
+}
+
+document.getElementById('tab-localproxy').addEventListener('input', e => {
+  if (['lpListen', 'lpProxyURL', 'lpLogPath'].includes(e.target.id)) lpDirty = true;
+});
+document.getElementById('tab-localproxy').addEventListener('change', e => {
+  if (['lpEgressMode', 'lpFingerprint', 'lpMirrorJSCookies'].includes(e.target.id)) lpDirty = true;
+});
+
+document.getElementById('lpRefreshBtn').addEventListener('click', () => fetchLocalProxyState(false));
+document.getElementById('lpResetFormBtn').addEventListener('click', () => {
+  populateLocalProxyForm(true);
+  showToast('已恢复 LocalProxy 当前配置值');
+});
+
+document.getElementById('lpToggleEnabled').addEventListener('change', async e => {
+  const enabled = e.target.checked;
+  const payload = Object.assign({ enabled }, enabled ? collectLocalProxyForm() : {});
+  try {
+    const r = await api('/api/localproxy/toggle', payload);
+    lpState = r.localProxy;
+    lpDirty = false;
+    renderLocalProxy(true);
+    showToast(enabled ? 'LocalProxy 插件已启动: ' + lpState.listen : 'LocalProxy 插件已停止');
+  } catch (err) {
+    if (err.data && err.data.localProxy) lpState = err.data.localProxy;
+    renderLocalProxy(false);
+    showToast('切换插件失败: ' + err.message);
+  }
+});
+
+document.getElementById('lpSaveEgressBtn').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/localproxy/egress', collectLocalProxyForm());
+    lpState = r.localProxy;
+    lpDirty = false;
+    renderLocalProxy(true);
+    showToast(r.restarted ? '配置已保存并平滑重启 LocalProxy' : '配置已热切换生效');
+  } catch (err) {
+    if (err.data && err.data.localProxy) lpState = err.data.localProxy;
+    renderLocalProxy(false);
+    showToast('应用配置失败: ' + err.message);
+  }
+});
+
+document.getElementById('lpAddSiteBtn').addEventListener('click', async () => {
+  const input = document.getElementById('lpNewSiteOrigin');
+  const origin = input.value.trim();
+  if (!origin) return;
+  try {
+    const r = await api('/api/localproxy/sites', { origin });
+    input.value = '';
+    lpState = r.localProxy;
+    renderLocalProxy(false);
+    showToast('已注册站点: ' + r.site.origin + ' -> ' + r.site.localOrigin);
+  } catch (err) {
+    showToast('注册站点失败: ' + err.message);
+  }
+});
+
+document.getElementById('lpSitesTableBody').addEventListener('click', async e => {
+  const btn = e.target.closest('[data-lp-action]');
+  if (!btn) return;
+  const action = btn.dataset.lpAction;
+  try {
+    if (action === 'pick-cookie') {
+      document.getElementById('lpCookieOriginSelect').value = btn.dataset.origin || '';
+      document.getElementById('lpCookieOriginInput').value = btn.dataset.origin || '';
+      document.getElementById('lpCookieRaw').focus();
+    } else if (action === 'reset-cookie') {
+      const r = await api('/api/localproxy/cookies/reset', { origin: btn.dataset.origin });
+      lpState = r.localProxy;
+      renderLocalProxy(false);
+      showToast('已清空 ' + btn.dataset.origin + ' 的 Cookie');
+    } else if (action === 'remove-site') {
+      const r = await apiReq('DELETE', '/api/localproxy/sites', { id: btn.dataset.id });
+      lpState = r.localProxy;
+      renderLocalProxy(false);
+      showToast('已删除站点: ' + (btn.dataset.origin || btn.dataset.id));
+    }
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+document.getElementById('lpResetAllCookiesBtn').addEventListener('click', async () => {
+  try {
+    const r = await api('/api/localproxy/cookies/reset', { origin: '' });
+    lpState = r.localProxy;
+    renderLocalProxy(false);
+    showToast('已清空全部站点的 Cookie');
+  } catch (err) {
+    showToast('清空失败: ' + err.message);
+  }
+});
+
+document.getElementById('lpImportCookiesBtn').addEventListener('click', async () => {
+  const origin = document.getElementById('lpCookieOriginInput').value.trim() || document.getElementById('lpCookieOriginSelect').value.trim();
+  const rawEl = document.getElementById('lpCookieRaw');
+  const raw = rawEl.value;
+  if (!origin) {
+    showToast('请先选择或填写目标站点 Origin');
+    return;
+  }
+  if (!raw.trim()) {
+    showToast('请粘贴原始 Cookie 内容');
+    return;
+  }
+  try {
+    const r = await api('/api/localproxy/cookies/import', { origin, raw });
+    rawEl.value = '';
+    lpState = r.localProxy;
+    renderLocalProxy(false);
+    showToast('已导入 ' + r.cookieCount + ' 个 Cookie 名称: ' + (r.cookieNames || []).join(', '));
+  } catch (err) {
+    showToast('导入 Cookie 失败: ' + err.message);
+  }
 });
 
 refresh(true);
