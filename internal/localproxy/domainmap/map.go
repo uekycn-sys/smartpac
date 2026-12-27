@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	ExtPrefix = "/__ext/"
-	WSPrefix  = "/__ws/"
+	ExtPrefix    = "/__ext/"
+	WSPrefix     = "/__ws/"
+	SourceManual = "manual"
+	SourceAuto   = "auto"
 )
 
 var (
@@ -30,6 +32,12 @@ type SiteEntry struct {
 	ID          string `json:"id"`
 	Origin      string `json:"origin"`
 	LocalOrigin string `json:"localOrigin"`
+	Source      string `json:"source,omitempty"`
+}
+
+type persistedSite struct {
+	Origin string `json:"origin"`
+	Source string `json:"source,omitempty"`
 }
 
 type Registry struct {
@@ -43,6 +51,7 @@ type Registry struct {
 	persistPath   string
 	byOrigin      map[string]string
 	byID          map[string]*url.URL
+	bySource      map[string]string
 }
 
 func parseLocalBase(localBase string) (cleanBase, scheme, hostname, port, host string) {
@@ -74,6 +83,7 @@ func New(primary *url.URL, localBase string) *Registry {
 		localHost:     host,
 		byOrigin:      make(map[string]string),
 		byID:          make(map[string]*url.URL),
+		bySource:      make(map[string]string),
 	}
 }
 
@@ -190,8 +200,15 @@ func ValidateTargetOrigin(raw string) (*url.URL, error) {
 	return normalizeOriginURL(u), nil
 }
 
+func normalizeSource(source string) string {
+	if strings.EqualFold(strings.TrimSpace(source), SourceManual) {
+		return SourceManual
+	}
+	return SourceAuto
+}
+
 func (r *Registry) Register(u *url.URL) string {
-	id, _, _, err := r.RegisterOrigin(u)
+	id, _, _, err := r.RegisterOriginWithSource(u, SourceAuto)
 	if err != nil || id == "" {
 		return ""
 	}
@@ -199,6 +216,10 @@ func (r *Registry) Register(u *url.URL) string {
 }
 
 func (r *Registry) RegisterOrigin(u *url.URL) (string, string, *url.URL, error) {
+	return r.RegisterOriginWithSource(u, SourceManual)
+}
+
+func (r *Registry) RegisterOriginWithSource(u *url.URL, source string) (string, string, *url.URL, error) {
 	if u == nil {
 		return "", "", nil, fmt.Errorf("origin is required")
 	}
@@ -206,6 +227,7 @@ func (r *Registry) RegisterOrigin(u *url.URL) (string, string, *url.URL, error) 
 	if err != nil {
 		return "", "", nil, err
 	}
+	src := normalizeSource(source)
 	originKey := norm.Scheme + "://" + norm.Host
 
 	r.mu.Lock()
@@ -215,6 +237,18 @@ func (r *Registry) RegisterOrigin(u *url.URL) (string, string, *url.URL, error) 
 		return "", r.localBase, norm, nil
 	}
 	if id, ok := r.byOrigin[originKey]; ok {
+		if src == SourceManual && r.bySource[id] != SourceManual {
+			prevSrc, hadSrc := r.bySource[id]
+			r.bySource[id] = SourceManual
+			if err := r.saveLocked(); err != nil {
+				if hadSrc {
+					r.bySource[id] = prevSrc
+				} else {
+					delete(r.bySource, id)
+				}
+				return "", "", nil, err
+			}
+		}
 		return id, r.localOriginForIDLocked(id), norm, nil
 	}
 
@@ -228,6 +262,9 @@ func (r *Registry) RegisterOrigin(u *url.URL) (string, string, *url.URL, error) 
 		}
 		if sameOrigin(existing, norm) {
 			r.byOrigin[originKey] = id
+			if src == SourceManual && r.bySource[id] != SourceManual {
+				r.bySource[id] = SourceManual
+			}
 			return id, r.localOriginForIDLocked(id), norm, nil
 		}
 		id = fmt.Sprintf("%s-%d", baseID, i)
@@ -235,12 +272,23 @@ func (r *Registry) RegisterOrigin(u *url.URL) (string, string, *url.URL, error) 
 
 	r.byOrigin[originKey] = id
 	r.byID[id] = norm
+	r.bySource[id] = src
 	if err := r.saveLocked(); err != nil {
 		delete(r.byOrigin, originKey)
 		delete(r.byID, id)
+		delete(r.bySource, id)
 		return "", "", nil, err
 	}
 	return id, r.localOriginForIDLocked(id), norm, nil
+}
+
+func (r *Registry) SourceOfID(id string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if src, ok := r.bySource[id]; ok && src != "" {
+		return src
+	}
+	return SourceManual
 }
 
 func (r *Registry) RemoveID(id string) (*url.URL, bool, error) {
@@ -258,18 +306,162 @@ func (r *Registry) RemoveID(id string) (*url.URL, bool, error) {
 	}
 	originKey := existing.Scheme + "://" + existing.Host
 	prevID, hadOrigin := r.byOrigin[originKey]
+	prevSrc, hadSrc := r.bySource[cleanID]
 
 	delete(r.byID, cleanID)
 	delete(r.byOrigin, originKey)
+	delete(r.bySource, cleanID)
 	if err := r.saveLocked(); err != nil {
 		r.byID[cleanID] = existing
 		if hadOrigin {
 			r.byOrigin[originKey] = prevID
 		}
+		if hadSrc {
+			r.bySource[cleanID] = prevSrc
+		}
 		return nil, false, err
 	}
 	cp := *existing
 	return &cp, true, nil
+}
+
+func (r *Registry) RemoveIDs(ids []string) ([]*url.URL, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	type backupEntry struct {
+		id        string
+		url       *url.URL
+		originKey string
+		prevID    string
+		hadOrigin bool
+		prevSrc   string
+		hadSrc    bool
+	}
+	seen := make(map[string]struct{}, len(ids))
+	backups := make([]backupEntry, 0, len(ids))
+	removed := make([]*url.URL, 0, len(ids))
+
+	for _, rawID := range ids {
+		cleanID := strings.TrimSpace(rawID)
+		if cleanID == "" {
+			continue
+		}
+		if _, dup := seen[cleanID]; dup {
+			continue
+		}
+		seen[cleanID] = struct{}{}
+		existing, ok := r.byID[cleanID]
+		if !ok {
+			continue
+		}
+		originKey := existing.Scheme + "://" + existing.Host
+		prevID, hadOrigin := r.byOrigin[originKey]
+		prevSrc, hadSrc := r.bySource[cleanID]
+		backups = append(backups, backupEntry{
+			id:        cleanID,
+			url:       existing,
+			originKey: originKey,
+			prevID:    prevID,
+			hadOrigin: hadOrigin,
+			prevSrc:   prevSrc,
+			hadSrc:    hadSrc,
+		})
+		delete(r.byID, cleanID)
+		delete(r.byOrigin, originKey)
+		delete(r.bySource, cleanID)
+		cp := *existing
+		removed = append(removed, &cp)
+	}
+	if len(backups) == 0 {
+		return nil, nil
+	}
+	if err := r.saveLocked(); err != nil {
+		for _, b := range backups {
+			r.byID[b.id] = b.url
+			if b.hadOrigin {
+				r.byOrigin[b.originKey] = b.prevID
+			}
+			if b.hadSrc {
+				r.bySource[b.id] = b.prevSrc
+			}
+		}
+		return nil, err
+	}
+	return removed, nil
+}
+
+func (r *Registry) ClearAll() ([]*url.URL, error) {
+	return r.clearLocked("")
+}
+
+func (r *Registry) ClearBySource(source string) ([]*url.URL, error) {
+	return r.clearLocked(normalizeSource(source))
+}
+
+func (r *Registry) clearLocked(filterSource string) ([]*url.URL, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	type backupEntry struct {
+		id        string
+		url       *url.URL
+		originKey string
+		prevID    string
+		hadOrigin bool
+		prevSrc   string
+		hadSrc    bool
+	}
+	var backups []backupEntry
+	var removed []*url.URL
+
+	for id, existing := range r.byID {
+		src := r.bySource[id]
+		if src == "" {
+			src = SourceManual
+		}
+		if filterSource != "" && src != filterSource {
+			continue
+		}
+		originKey := existing.Scheme + "://" + existing.Host
+		prevID, hadOrigin := r.byOrigin[originKey]
+		prevSrc, hadSrc := r.bySource[id]
+		backups = append(backups, backupEntry{
+			id:        id,
+			url:       existing,
+			originKey: originKey,
+			prevID:    prevID,
+			hadOrigin: hadOrigin,
+			prevSrc:   prevSrc,
+			hadSrc:    hadSrc,
+		})
+		cp := *existing
+		removed = append(removed, &cp)
+	}
+	if len(backups) == 0 {
+		return nil, nil
+	}
+	for _, b := range backups {
+		delete(r.byID, b.id)
+		delete(r.byOrigin, b.originKey)
+		delete(r.bySource, b.id)
+	}
+	if err := r.saveLocked(); err != nil {
+		for _, b := range backups {
+			r.byID[b.id] = b.url
+			if b.hadOrigin {
+				r.byOrigin[b.originKey] = b.prevID
+			}
+			if b.hadSrc {
+				r.bySource[b.id] = b.prevSrc
+			}
+		}
+		return nil, err
+	}
+	return removed, nil
 }
 
 func (r *Registry) ListSites() []SiteEntry {
@@ -278,10 +470,15 @@ func (r *Registry) ListSites() []SiteEntry {
 
 	out := make([]SiteEntry, 0, len(r.byID))
 	for id, u := range r.byID {
+		src := r.bySource[id]
+		if src == "" {
+			src = SourceManual
+		}
 		out = append(out, SiteEntry{
 			ID:          id,
 			Origin:      u.Scheme + "://" + u.Host,
 			LocalOrigin: r.localOriginForIDLocked(id),
+			Source:      src,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -305,11 +502,39 @@ func (r *Registry) SetPersistFile(path string) {
 	if err != nil {
 		return
 	}
-	var saved map[string]string
-	if err := json.Unmarshal(data, &saved); err != nil {
+
+	var savedV2 map[string]persistedSite
+	if err := json.Unmarshal(data, &savedV2); err == nil {
+		for id, entry := range savedV2 {
+			cleanID := strings.TrimSpace(id)
+			if cleanID == "" {
+				continue
+			}
+			norm, err := ValidateTargetOrigin(entry.Origin)
+			if err != nil {
+				continue
+			}
+			originKey := norm.Scheme + "://" + norm.Host
+			src := SourceManual
+			if strings.EqualFold(strings.TrimSpace(entry.Source), SourceAuto) {
+				src = SourceAuto
+			}
+			if _, exists := r.byID[cleanID]; !exists {
+				r.byID[cleanID] = norm
+				r.bySource[cleanID] = src
+			}
+			if _, exists := r.byOrigin[originKey]; !exists {
+				r.byOrigin[originKey] = cleanID
+			}
+		}
 		return
 	}
-	for id, rawOrigin := range saved {
+
+	var savedLegacy map[string]string
+	if err := json.Unmarshal(data, &savedLegacy); err != nil {
+		return
+	}
+	for id, rawOrigin := range savedLegacy {
 		cleanID := strings.TrimSpace(id)
 		if cleanID == "" {
 			continue
@@ -321,6 +546,7 @@ func (r *Registry) SetPersistFile(path string) {
 		originKey := norm.Scheme + "://" + norm.Host
 		if _, exists := r.byID[cleanID]; !exists {
 			r.byID[cleanID] = norm
+			r.bySource[cleanID] = SourceManual
 		}
 		if _, exists := r.byOrigin[originKey]; !exists {
 			r.byOrigin[originKey] = cleanID
@@ -332,9 +558,16 @@ func (r *Registry) saveLocked() error {
 	if r.persistPath == "" {
 		return nil
 	}
-	out := make(map[string]string, len(r.byID))
+	out := make(map[string]persistedSite, len(r.byID))
 	for id, u := range r.byID {
-		out[id] = u.Scheme + "://" + u.Host
+		src := r.bySource[id]
+		if src == "" {
+			src = SourceManual
+		}
+		out[id] = persistedSite{
+			Origin: u.Scheme + "://" + u.Host,
+			Source: src,
+		}
 	}
 	data, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {

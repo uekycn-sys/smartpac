@@ -40,6 +40,7 @@ type Site struct {
 	ID          string   `json:"id"`
 	Origin      string   `json:"origin"`
 	LocalOrigin string   `json:"localOrigin"`
+	Source      string   `json:"source,omitempty"`
 	CookieCount int      `json:"cookieCount"`
 	CookieNames []string `json:"cookieNames"`
 }
@@ -294,6 +295,7 @@ func (s *Service) State() State {
 			ID:          e.ID,
 			Origin:      e.Origin,
 			LocalOrigin: e.LocalOrigin,
+			Source:      e.Source,
 			CookieCount: len(names),
 			CookieNames: names,
 		})
@@ -331,6 +333,7 @@ func (s *Service) AddSite(origin string) (Site, error) {
 		ID:          id,
 		Origin:      norm.Scheme + "://" + norm.Host,
 		LocalOrigin: localOrigin,
+		Source:      s.reg.SourceOfID(id),
 		CookieCount: len(names),
 		CookieNames: names,
 	}, nil
@@ -346,6 +349,40 @@ func (s *Service) RemoveSite(id string) error {
 	}
 	_ = s.jar.ResetOrigin(removed)
 	return nil
+}
+
+func (s *Service) RemoveSites(ids []string) (int, error) {
+	removed, err := s.reg.RemoveIDs(ids)
+	if err != nil {
+		return 0, err
+	}
+	for _, u := range removed {
+		_ = s.jar.ResetOrigin(u)
+	}
+	return len(removed), nil
+}
+
+func (s *Service) ClearSites(source string) (int, error) {
+	var (
+		removed []*url.URL
+		err     error
+	)
+	if strings.TrimSpace(source) == "" {
+		removed, err = s.reg.ClearAll()
+		if err != nil {
+			return 0, err
+		}
+		_ = s.jar.Reset()
+		return len(removed), nil
+	}
+	removed, err = s.reg.ClearBySource(source)
+	if err != nil {
+		return 0, err
+	}
+	for _, u := range removed {
+		_ = s.jar.ResetOrigin(u)
+	}
+	return len(removed), nil
 }
 
 func (s *Service) ImportCookies(origin, raw string) ([]string, error) {

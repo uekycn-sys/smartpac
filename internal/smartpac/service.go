@@ -2267,10 +2267,43 @@ func (s *Service) handleAPILocalProxySites(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "site": site, "localProxy": lp.State()})
 	case http.MethodDelete:
 		var body struct {
-			ID string `json:"id"`
+			ID    string   `json:"id"`
+			IDs   []string `json:"ids"`
+			Clear string   `json:"clear"`
 		}
 		if err := readJSONBody(r, &body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		clearMode := strings.ToLower(strings.TrimSpace(body.Clear))
+		if clearMode != "" {
+			var src string
+			switch clearMode {
+			case "all":
+				src = ""
+			case "auto", "manual":
+				src = clearMode
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效的 clear 参数，仅支持 all、auto 或 manual"})
+				return
+			}
+			removed, err := lp.ClearSites(src)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			s.syncLocalProxySitesConfig(lp)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed, "localProxy": lp.State()})
+			return
+		}
+		if len(body.IDs) > 0 {
+			removed, err := lp.RemoveSites(body.IDs)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			s.syncLocalProxySitesConfig(lp)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed, "localProxy": lp.State()})
 			return
 		}
 		id := strings.TrimSpace(body.ID)
@@ -2278,7 +2311,7 @@ func (s *Service) handleAPILocalProxySites(w http.ResponseWriter, r *http.Reques
 			id = strings.TrimSpace(r.URL.Query().Get("id"))
 		}
 		if id == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少站点 id"})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少站点 id、ids 或 clear 参数"})
 			return
 		}
 		if err := lp.RemoveSite(id); err != nil {
@@ -2290,7 +2323,7 @@ func (s *Service) handleAPILocalProxySites(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		s.syncLocalProxySitesConfig(lp)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "localProxy": lp.State()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": 1, "localProxy": lp.State()})
 	default:
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 	}

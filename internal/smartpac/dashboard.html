@@ -875,19 +875,32 @@
           <div class="panel-sub">仅允许 http:// 或 https:// 公网 origin，拒绝回环与私网/内网 IP</div>
         </div>
         <div class="row-actions">
+          <button class="btn btn-sm btn-danger" id="lpClearAutoSitesBtn">清理自动站点</button>
+          <button class="btn btn-sm btn-danger" id="lpClearAllSitesBtn">清空全部站点</button>
           <button class="btn btn-sm btn-danger" id="lpResetAllCookiesBtn">清空全部站点 Cookie</button>
         </div>
       </div>
 
-      <div class="add-box" style="margin-top:0;margin-bottom:12px">
+      <div class="add-box" style="margin-top:0;margin-bottom:10px">
         <input type="text" id="lpNewSiteOrigin" placeholder="输入站点 origin，例如 https://example.com" style="flex:1;min-width:240px">
         <button class="btn btn-primary" id="lpAddSiteBtn">注册站点</button>
+      </div>
+
+      <div class="add-box" style="margin-top:0;margin-bottom:12px;align-items:center">
+        <select id="lpSiteSourceFilter" style="width:130px">
+          <option value="all">全部来源</option>
+          <option value="manual">仅手动注册</option>
+          <option value="auto">仅自动派生</option>
+        </select>
+        <input type="text" id="lpSiteFilterInput" placeholder="按域名筛选（如 zhihu.com）" style="flex:1;min-width:180px">
+        <button class="btn btn-sm btn-danger" id="lpDeleteSelectedSitesBtn" disabled>删除选中 (0)</button>
       </div>
 
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
+              <th style="width:36px"><input type="checkbox" id="lpSelectAllSites" title="全选当前列表"></th>
               <th>原始 Origin</th>
               <th>本地映射链接</th>
               <th>已存 Cookie (仅名称)</th>
@@ -895,7 +908,7 @@
             </tr>
           </thead>
           <tbody id="lpSitesTableBody">
-            <tr><td colspan="4" class="muted">暂无注册站点</td></tr>
+            <tr><td colspan="5" class="muted">暂无注册站点</td></tr>
           </tbody>
         </table>
       </div>
@@ -1785,33 +1798,85 @@ function renderLocalProxy(forceForm = false) {
   }
 
   const sites = lpState.sites || [];
+  if (!window.lpSelectedSiteIds) window.lpSelectedSiteIds = new Set();
+  const validIds = new Set(sites.map(s => s.id));
+  for (const id of Array.from(window.lpSelectedSiteIds)) {
+    if (!validIds.has(id)) window.lpSelectedSiteIds.delete(id);
+  }
+
+  const sourceFilterEl = document.getElementById('lpSiteSourceFilter');
+  const keywordEl = document.getElementById('lpSiteFilterInput');
+  const sourceFilter = sourceFilterEl ? sourceFilterEl.value : 'all';
+  const keyword = keywordEl ? keywordEl.value.trim().toLowerCase() : '';
+
+  const filteredSites = sites.filter(s => {
+    const src = s.source === 'manual' ? 'manual' : 'auto';
+    if (sourceFilter !== 'all' && src !== sourceFilter) return false;
+    if (keyword && !(s.origin || '').toLowerCase().includes(keyword) && !(s.localOrigin || '').toLowerCase().includes(keyword)) return false;
+    return true;
+  });
+
   const tbody = document.getElementById('lpSitesTableBody');
   const selectEl = document.getElementById('lpCookieOriginSelect');
   const prevSel = selectEl.value;
+  const selectAllEl = document.getElementById('lpSelectAllSites');
+  const delSelectedBtn = document.getElementById('lpDeleteSelectedSitesBtn');
+  const clearAutoBtn = document.getElementById('lpClearAutoSitesBtn');
+  const clearAllBtn = document.getElementById('lpClearAllSitesBtn');
+
+  const autoCount = sites.filter(s => s.source !== 'manual').length;
+  if (clearAutoBtn) {
+    clearAutoBtn.textContent = autoCount > 0 ? '清理自动站点 (' + autoCount + ')' : '清理自动站点';
+    clearAutoBtn.disabled = autoCount === 0;
+  }
+  if (clearAllBtn) {
+    clearAllBtn.disabled = sites.length === 0;
+  }
 
   if (sites.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="4" class="muted">暂无注册站点，请在上方输入 http:// 或 https:// origin 注册</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无注册站点，请在上方输入 http:// 或 https:// origin 注册</td></tr>';
     selectEl.innerHTML = '<option value="">请先注册站点...</option>';
   } else {
-    tbody.innerHTML = sites.map(s => {
-      const names = (s.cookieNames || []).map(n => '<span class="badge b-teal mono">' + esc(n) + '</span>').join(' ');
-      const cookieCell = s.cookieCount > 0 ? names : '<span class="muted">无</span>';
-      const href = esc(safeHttpUrl(s.localOrigin));
-      return '<tr>' +
-        '<td class="mono"><strong>' + esc(s.origin) + '</strong></td>' +
-        '<td class="mono"><a href="' + href + '" target="_blank" rel="noopener noreferrer" style="color:#60a5fa">' + esc(s.localOrigin) + '</a></td>' +
-        '<td>' + cookieCell + '</td>' +
-        '<td><div class="row-actions">' +
-          '<button class="btn btn-xs" data-lp-action="pick-cookie" data-origin="' + esc(s.origin) + '">导入 Cookie</button>' +
-          '<button class="btn btn-xs" data-lp-action="reset-cookie" data-origin="' + esc(s.origin) + '">清空 Cookie</button>' +
-          '<button class="btn btn-xs btn-danger" data-lp-action="remove-site" data-id="' + esc(s.id) + '" data-origin="' + esc(s.origin) + '">删除</button>' +
-        '</div></td>' +
-      '</tr>';
-    }).join('');
+    if (filteredSites.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">没有符合当前筛选条件的站点</td></tr>';
+    } else {
+      tbody.innerHTML = filteredSites.map(s => {
+        const names = (s.cookieNames || []).map(n => '<span class="badge b-teal mono">' + esc(n) + '</span>').join(' ');
+        const cookieCell = s.cookieCount > 0 ? names : '<span class="muted">无</span>';
+        const href = esc(safeHttpUrl(s.localOrigin));
+        const isManual = s.source === 'manual';
+        const srcBadge = isManual
+          ? '<span class="badge b-green" style="margin-left:6px">手动</span>'
+          : '<span class="badge b-slate" style="margin-left:6px">自动</span>';
+        const checked = window.lpSelectedSiteIds.has(s.id) ? ' checked' : '';
+        return '<tr>' +
+          '<td><input type="checkbox" class="lp-site-checkbox" data-id="' + esc(s.id) + '"' + checked + '></td>' +
+          '<td class="mono"><strong>' + esc(s.origin) + '</strong>' + srcBadge + '</td>' +
+          '<td class="mono"><a href="' + href + '" target="_blank" rel="noopener noreferrer" style="color:#60a5fa">' + esc(s.localOrigin) + '</a></td>' +
+          '<td>' + cookieCell + '</td>' +
+          '<td><div class="row-actions">' +
+            '<button class="btn btn-xs" data-lp-action="pick-cookie" data-origin="' + esc(s.origin) + '">导入 Cookie</button>' +
+            '<button class="btn btn-xs" data-lp-action="reset-cookie" data-origin="' + esc(s.origin) + '">清空 Cookie</button>' +
+            '<button class="btn btn-xs btn-danger" data-lp-action="remove-site" data-id="' + esc(s.id) + '" data-origin="' + esc(s.origin) + '">删除</button>' +
+          '</div></td>' +
+        '</tr>';
+      }).join('');
+    }
     selectEl.innerHTML = sites.map(s => '<option value="' + esc(s.origin) + '">' + esc(s.origin) + '</option>').join('');
     if (prevSel && sites.some(s => s.origin === prevSel)) {
       selectEl.value = prevSel;
     }
+  }
+
+  if (selectAllEl) {
+    const allFilteredSelected = filteredSites.length > 0 && filteredSites.every(s => window.lpSelectedSiteIds.has(s.id));
+    selectAllEl.checked = allFilteredSelected;
+    selectAllEl.disabled = filteredSites.length === 0;
+  }
+  if (delSelectedBtn) {
+    const selCount = window.lpSelectedSiteIds.size;
+    delSelectedBtn.textContent = '删除选中 (' + selCount + ')';
+    delSelectedBtn.disabled = selCount === 0;
   }
 }
 
@@ -1907,6 +1972,79 @@ document.getElementById('lpSitesTableBody').addEventListener('click', async e =>
     }
   } catch (err) {
     showToast(err.message);
+  }
+});
+
+document.getElementById('lpSitesTableBody').addEventListener('change', e => {
+  const cb = e.target.closest('.lp-site-checkbox');
+  if (!cb) return;
+  if (!window.lpSelectedSiteIds) window.lpSelectedSiteIds = new Set();
+  const id = cb.dataset.id;
+  if (cb.checked) window.lpSelectedSiteIds.add(id);
+  else window.lpSelectedSiteIds.delete(id);
+  renderLocalProxy(false);
+});
+
+document.getElementById('lpSelectAllSites').addEventListener('change', e => {
+  if (!lpState) return;
+  if (!window.lpSelectedSiteIds) window.lpSelectedSiteIds = new Set();
+  const sites = lpState.sites || [];
+  const sourceFilter = document.getElementById('lpSiteSourceFilter').value;
+  const keyword = document.getElementById('lpSiteFilterInput').value.trim().toLowerCase();
+  const filteredSites = sites.filter(s => {
+    const src = s.source === 'manual' ? 'manual' : 'auto';
+    if (sourceFilter !== 'all' && src !== sourceFilter) return false;
+    if (keyword && !(s.origin || '').toLowerCase().includes(keyword) && !(s.localOrigin || '').toLowerCase().includes(keyword)) return false;
+    return true;
+  });
+  for (const s of filteredSites) {
+    if (e.target.checked) window.lpSelectedSiteIds.add(s.id);
+    else window.lpSelectedSiteIds.delete(s.id);
+  }
+  renderLocalProxy(false);
+});
+
+document.getElementById('lpSiteSourceFilter').addEventListener('change', () => renderLocalProxy(false));
+document.getElementById('lpSiteFilterInput').addEventListener('input', () => renderLocalProxy(false));
+
+document.getElementById('lpDeleteSelectedSitesBtn').addEventListener('click', async () => {
+  const ids = window.lpSelectedSiteIds ? Array.from(window.lpSelectedSiteIds) : [];
+  if (ids.length === 0) return;
+  if (!confirm('确定删除选中的 ' + ids.length + ' 个站点及其 Cookie 吗？')) return;
+  try {
+    const r = await apiReq('DELETE', '/api/localproxy/sites', { ids });
+    window.lpSelectedSiteIds.clear();
+    lpState = r.localProxy;
+    renderLocalProxy(false);
+    showToast('已删除 ' + (r.removed ?? ids.length) + ' 个选中站点');
+  } catch (err) {
+    showToast('批量删除失败: ' + err.message);
+  }
+});
+
+document.getElementById('lpClearAutoSitesBtn').addEventListener('click', async () => {
+  if (!confirm('确定清理全部自动派生站点及其 Cookie 吗？手动注册的站点将保留。')) return;
+  try {
+    const r = await apiReq('DELETE', '/api/localproxy/sites', { clear: 'auto' });
+    if (window.lpSelectedSiteIds) window.lpSelectedSiteIds.clear();
+    lpState = r.localProxy;
+    renderLocalProxy(false);
+    showToast('已清理 ' + (r.removed ?? 0) + ' 个自动派生站点');
+  } catch (err) {
+    showToast('清理自动站点失败: ' + err.message);
+  }
+});
+
+document.getElementById('lpClearAllSitesBtn').addEventListener('click', async () => {
+  if (!confirm('确定清空全部站点映射及其 Cookie 吗？此操作不可撤销。')) return;
+  try {
+    const r = await apiReq('DELETE', '/api/localproxy/sites', { clear: 'all' });
+    if (window.lpSelectedSiteIds) window.lpSelectedSiteIds.clear();
+    lpState = r.localProxy;
+    renderLocalProxy(false);
+    showToast('已清空 ' + (r.removed ?? 0) + ' 个站点');
+  } catch (err) {
+    showToast('清空站点失败: ' + err.message);
   }
 });
 
