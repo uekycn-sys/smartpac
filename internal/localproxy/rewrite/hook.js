@@ -244,9 +244,12 @@
   var origSetAttr = Element.prototype.setAttribute;
   var urlAttrNames = { src: true, href: true, poster: true, data: true, action: true };
   Element.prototype.setAttribute = maskNative(function setAttribute(name, value) {
-    if (typeof name === "string" && typeof value === "string") {
+    if (typeof name === "string") {
       var key = name.toLowerCase();
-      if (urlAttrNames[key] && !(key === "href" && this.tagName === "A")) {
+      if (key === "integrity" && (this.tagName === "SCRIPT" || this.tagName === "LINK")) {
+        return;
+      }
+      if (typeof value === "string" && urlAttrNames[key] && !(key === "href" && this.tagName === "A")) {
         value = rewriteURL(value);
       }
     }
@@ -272,6 +275,19 @@
     });
   }
 
+  function stripIntegrityProp(proto) {
+    if (!proto) return;
+    var desc = Object.getOwnPropertyDescriptor(proto, "integrity");
+    if (!desc || !desc.set || !desc.configurable) return;
+    var wrappedSet = maskNative(function () {}, desc.set);
+    Object.defineProperty(proto, "integrity", {
+      get: desc.get,
+      set: wrappedSet,
+      enumerable: desc.enumerable,
+      configurable: true,
+    });
+  }
+
   hookURLProp(window.HTMLScriptElement && HTMLScriptElement.prototype, "src");
   hookURLProp(window.HTMLImageElement && HTMLImageElement.prototype, "src");
   hookURLProp(window.HTMLLinkElement && HTMLLinkElement.prototype, "href");
@@ -279,6 +295,8 @@
   hookURLProp(window.HTMLSourceElement && HTMLSourceElement.prototype, "src");
   hookURLProp(window.HTMLMediaElement && HTMLMediaElement.prototype, "src");
   hookURLProp(window.HTMLVideoElement && HTMLVideoElement.prototype, "poster");
+  stripIntegrityProp(window.HTMLScriptElement && HTMLScriptElement.prototype);
+  stripIntegrityProp(window.HTMLLinkElement && HTMLLinkElement.prototype);
 
   var originKey = Symbol.for("__lp_origin__");
   var selfID = matchLocalID(localOrigin);
