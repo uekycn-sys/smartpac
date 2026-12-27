@@ -1964,6 +1964,10 @@ func (s *Service) buildLocalProxyConfigLocked() localproxy.Config {
 	if s.outbounds != nil {
 		dialFn = s.outbounds.DialContext
 	}
+	saveImages := false
+	if lp.SaveImages != nil {
+		saveImages = *lp.SaveImages
+	}
 	return localproxy.Config{
 		Listen:          listen,
 		DataDir:         s.localProxyDataDirLocked(),
@@ -1972,6 +1976,8 @@ func (s *Service) buildLocalProxyConfigLocked() localproxy.Config {
 		MirrorJSCookies: s.cfg.LocalProxyMirrorJSCookies(),
 		Fingerprint:     fp,
 		LogPath:         strings.TrimSpace(lp.LogPath),
+		SaveImages:      saveImages,
+		SaveImagesDir:   strings.TrimSpace(lp.SaveImagesDir),
 		Sites:           append([]string(nil), lp.Sites...),
 		DialContext:     dialFn,
 	}
@@ -2009,6 +2015,9 @@ func (s *Service) persistLocalProxyConfig(nextCfg localproxy.Config, enabled boo
 	lpCfg.MirrorJSCookies = &mirror
 	lpCfg.Fingerprint = nextCfg.Fingerprint
 	lpCfg.LogPath = nextCfg.LogPath
+	saveImgs := nextCfg.SaveImages
+	lpCfg.SaveImages = &saveImgs
+	lpCfg.SaveImagesDir = strings.TrimSpace(nextCfg.SaveImagesDir)
 	cfgPath := s.configPath
 	var saveErr error
 	if cfgPath != "" {
@@ -2041,7 +2050,7 @@ func (s *Service) syncLocalProxySitesConfig(lp *localproxy.Service) {
 	}
 }
 
-func (s *Service) prepareLocalProxyUpdate(listen, egressMode, proxyURL *string, mirrorJS *bool, fingerprint, logPath *string) (localproxy.Config, error) {
+func (s *Service) prepareLocalProxyUpdate(listen, egressMode, proxyURL *string, mirrorJS *bool, fingerprint, logPath *string, saveImages *bool, saveImagesDir *string) (localproxy.Config, error) {
 	s.mu.Lock()
 	cfg := s.buildLocalProxyConfigLocked()
 	s.mu.Unlock()
@@ -2091,6 +2100,12 @@ func (s *Service) prepareLocalProxyUpdate(listen, egressMode, proxyURL *string, 
 	if logPath != nil {
 		cfg.LogPath = strings.TrimSpace(*logPath)
 	}
+	if saveImages != nil {
+		cfg.SaveImages = *saveImages
+	}
+	if saveImagesDir != nil {
+		cfg.SaveImagesDir = strings.TrimSpace(*saveImagesDir)
+	}
 	return cfg, nil
 }
 
@@ -2129,6 +2144,8 @@ func (s *Service) handleAPILocalProxyToggle(w http.ResponseWriter, r *http.Reque
 		MirrorJSCookies *bool   `json:"mirrorJSCookies,omitempty"`
 		Fingerprint     *string `json:"fingerprint,omitempty"`
 		LogPath         *string `json:"logPath,omitempty"`
+		SaveImages      *bool   `json:"saveImages,omitempty"`
+		SaveImagesDir   *string `json:"saveImagesDir,omitempty"`
 	}
 	if err := readJSONBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -2157,7 +2174,7 @@ func (s *Service) handleAPILocalProxyToggle(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	nextCfg, err := s.prepareLocalProxyUpdate(body.Listen, body.EgressMode, body.ProxyURL, body.MirrorJSCookies, body.Fingerprint, body.LogPath)
+	nextCfg, err := s.prepareLocalProxyUpdate(body.Listen, body.EgressMode, body.ProxyURL, body.MirrorJSCookies, body.Fingerprint, body.LogPath, body.SaveImages, body.SaveImagesDir)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "enabled": s.localProxyEnabled(), "localProxy": lp.State()})
 		return
@@ -2201,12 +2218,14 @@ func (s *Service) handleAPILocalProxyEgress(w http.ResponseWriter, r *http.Reque
 		MirrorJSCookies *bool   `json:"mirrorJSCookies,omitempty"`
 		Fingerprint     *string `json:"fingerprint,omitempty"`
 		LogPath         *string `json:"logPath,omitempty"`
+		SaveImages      *bool   `json:"saveImages,omitempty"`
+		SaveImagesDir   *string `json:"saveImagesDir,omitempty"`
 	}
 	if err := readJSONBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	nextCfg, err := s.prepareLocalProxyUpdate(body.Listen, body.EgressMode, body.ProxyURL, body.MirrorJSCookies, body.Fingerprint, body.LogPath)
+	nextCfg, err := s.prepareLocalProxyUpdate(body.Listen, body.EgressMode, body.ProxyURL, body.MirrorJSCookies, body.Fingerprint, body.LogPath, body.SaveImages, body.SaveImagesDir)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "localProxy": lp.State()})
 		return

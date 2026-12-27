@@ -857,6 +857,16 @@
             <input type="checkbox" id="lpMirrorJSCookies" style="width:auto"> 镜像非 HttpOnly Cookie 到浏览器
           </label>
         </div>
+        <div class="field">
+          <label>自动保存图片</label>
+          <label style="display:flex;align-items:center;gap:8px;color:var(--text);cursor:pointer;padding:8px 0">
+            <input type="checkbox" id="lpSaveImages" style="width:auto"> 保存经过的图片到本地（跳过 <2KB 与 SVG）
+          </label>
+        </div>
+        <div class="field">
+          <label for="lpSaveImagesDir">图片保存目录（留空默认 DataDir/saved-images）</label>
+          <input type="text" id="lpSaveImagesDir" placeholder="例如 saved-images 或 D:\images">
+        </div>
       </div>
 
       <div class="toolbar" style="margin-top:12px;margin-bottom:0">
@@ -1752,6 +1762,8 @@ function populateLocalProxyForm(force = false) {
   document.getElementById('lpFingerprint').value = lpState.fingerprint === 'off' ? 'off' : 'chrome';
   document.getElementById('lpLogPath').value = lpState.logPath || '';
   document.getElementById('lpMirrorJSCookies').checked = lpState.mirrorJSCookies !== false;
+  document.getElementById('lpSaveImages').checked = !!lpState.saveImages;
+  document.getElementById('lpSaveImagesDir').value = lpState.saveImagesDir || '';
   lpDirty = false;
   lpLoadedOnce = true;
 }
@@ -1763,7 +1775,9 @@ function collectLocalProxyForm() {
     proxyURL: document.getElementById('lpProxyURL').value.trim(),
     fingerprint: document.getElementById('lpFingerprint').value,
     logPath: document.getElementById('lpLogPath').value.trim(),
-    mirrorJSCookies: document.getElementById('lpMirrorJSCookies').checked
+    mirrorJSCookies: document.getElementById('lpMirrorJSCookies').checked,
+    saveImages: document.getElementById('lpSaveImages').checked,
+    saveImagesDir: document.getElementById('lpSaveImagesDir').value.trim()
   };
 }
 
@@ -1893,10 +1907,10 @@ async function fetchLocalProxyState(forceForm = false) {
 }
 
 document.getElementById('tab-localproxy').addEventListener('input', e => {
-  if (['lpListen', 'lpProxyURL', 'lpLogPath'].includes(e.target.id)) lpDirty = true;
+  if (['lpListen', 'lpProxyURL', 'lpLogPath', 'lpSaveImagesDir'].includes(e.target.id)) lpDirty = true;
 });
 document.getElementById('tab-localproxy').addEventListener('change', e => {
-  if (['lpEgressMode', 'lpFingerprint', 'lpMirrorJSCookies'].includes(e.target.id)) lpDirty = true;
+  if (['lpEgressMode', 'lpFingerprint', 'lpMirrorJSCookies', 'lpSaveImages'].includes(e.target.id)) lpDirty = true;
 });
 
 document.getElementById('lpRefreshBtn').addEventListener('click', () => fetchLocalProxyState(false));

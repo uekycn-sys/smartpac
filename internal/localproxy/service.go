@@ -29,6 +29,8 @@ type Config struct {
 	MirrorJSCookies bool
 	Fingerprint     string
 	LogPath         string
+	SaveImages      bool
+	SaveImagesDir   string
 	Sites           []string
 	ReadOnly        bool
 	NoJSHook        bool
@@ -55,6 +57,8 @@ type State struct {
 	MirrorJSCookies bool   `json:"mirrorJSCookies"`
 	Fingerprint     string `json:"fingerprint"`
 	LogPath         string `json:"logPath,omitempty"`
+	SaveImages      bool   `json:"saveImages"`
+	SaveImagesDir   string `json:"saveImagesDir,omitempty"`
 	SitesFile       string `json:"sitesFile,omitempty"`
 	LastError       string `json:"lastError,omitempty"`
 	Sites           []Site `json:"sites"`
@@ -111,6 +115,7 @@ func normalizeConfig(cfg Config) Config {
 	cfg.DataDir = strings.TrimSpace(cfg.DataDir)
 	cfg.ProxyURL = strings.TrimSpace(cfg.ProxyURL)
 	cfg.LogPath = strings.TrimSpace(cfg.LogPath)
+	cfg.SaveImagesDir = strings.TrimSpace(cfg.SaveImagesDir)
 	if mode, err := lpconfig.NormalizeEgressMode(cfg.EgressMode); err == nil {
 		cfg.EgressMode = mode
 	} else {
@@ -123,11 +128,26 @@ func normalizeConfig(cfg Config) Config {
 	return cfg
 }
 
+func (s *Service) resolveSaveImagesDirLocked(dir, dataDir string) string {
+	d := strings.TrimSpace(dir)
+	if d == "" {
+		if dataDir != "" {
+			return filepath.Join(dataDir, "saved-images")
+		}
+		return ""
+	}
+	if !filepath.IsAbs(d) && dataDir != "" {
+		return filepath.Join(dataDir, d)
+	}
+	return d
+}
+
 func (s *Service) buildInternalConfigLocked() *lpconfig.Config {
 	logPath := s.cfg.LogPath
 	if logPath != "" && !filepath.IsAbs(logPath) && s.cfg.DataDir != "" {
 		logPath = filepath.Join(s.cfg.DataDir, logPath)
 	}
+	saveImagesDir := s.resolveSaveImagesDirLocked(s.cfg.SaveImagesDir, s.cfg.DataDir)
 	return &lpconfig.Config{
 		Listen:          s.cfg.Listen,
 		LocalBase:       lpconfig.DeriveLocalBase(s.cfg.Listen),
@@ -141,6 +161,8 @@ func (s *Service) buildInternalConfigLocked() *lpconfig.Config {
 		DialContext:     s.cfg.DialContext,
 		MirrorJSCookies: s.cfg.MirrorJSCookies,
 		Fingerprint:     s.cfg.Fingerprint,
+		SaveImages:      s.cfg.SaveImages,
+		SaveImagesDir:   saveImagesDir,
 	}
 }
 
@@ -276,6 +298,8 @@ func (s *Service) State() State {
 	if logPath != "" && !filepath.IsAbs(logPath) && s.cfg.DataDir != "" {
 		logPath = filepath.Join(s.cfg.DataDir, logPath)
 	}
+	saveImages := s.cfg.SaveImages
+	saveImagesDir := s.resolveSaveImagesDirLocked(s.cfg.SaveImagesDir, s.cfg.DataDir)
 	sitesFile := s.sitesFile
 	lastErr := s.lastError
 	localBase := s.reg.LocalBase()
@@ -310,6 +334,8 @@ func (s *Service) State() State {
 		MirrorJSCookies: mirrorJS,
 		Fingerprint:     fingerprint,
 		LogPath:         logPath,
+		SaveImages:      saveImages,
+		SaveImagesDir:   saveImagesDir,
 		SitesFile:       sitesFile,
 		LastError:       lastErr,
 		Sites:           sites,
@@ -441,6 +467,7 @@ func (s *Service) Configure(cfg Config) error {
 	norm := normalizeConfig(cfg)
 	s.mu.Lock()
 	prevDataDir := s.cfg.DataDir
+	saveImagesDir := s.resolveSaveImagesDirLocked(norm.SaveImagesDir, norm.DataDir)
 	lpCfg := &lpconfig.Config{
 		Listen:          norm.Listen,
 		LocalBase:       lpconfig.DeriveLocalBase(norm.Listen),
@@ -454,6 +481,8 @@ func (s *Service) Configure(cfg Config) error {
 		DialContext:     norm.DialContext,
 		MirrorJSCookies: norm.MirrorJSCookies,
 		Fingerprint:     norm.Fingerprint,
+		SaveImages:      norm.SaveImages,
+		SaveImagesDir:   saveImagesDir,
 	}
 	handler := s.handler
 	running := s.running
@@ -464,6 +493,7 @@ func (s *Service) Configure(cfg Config) error {
 			return err
 		}
 		handler.SetMirrorJSCookies(norm.MirrorJSCookies)
+		handler.SetSaveImages(norm.SaveImages, saveImagesDir)
 	} else if err := proxy.ValidateEgress(lpCfg); err != nil && norm.EgressMode == lpconfig.EgressModeProxy {
 		return err
 	}
@@ -476,6 +506,8 @@ func (s *Service) Configure(cfg Config) error {
 	s.cfg.MirrorJSCookies = norm.MirrorJSCookies
 	s.cfg.Fingerprint = norm.Fingerprint
 	s.cfg.LogPath = norm.LogPath
+	s.cfg.SaveImages = norm.SaveImages
+	s.cfg.SaveImagesDir = norm.SaveImagesDir
 	s.cfg.ReadOnly = norm.ReadOnly
 	s.cfg.NoJSHook = norm.NoJSHook
 	s.cfg.Insecure = norm.Insecure

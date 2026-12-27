@@ -28,6 +28,8 @@ type Config struct {
 	DialContext     func(ctx context.Context, network, address string) (net.Conn, error)
 	MirrorJSCookies bool
 	Fingerprint     string
+	SaveImages      bool
+	SaveImagesDir   string
 }
 
 func NormalizeEgressMode(mode string) (string, error) {
@@ -56,6 +58,7 @@ func (c *Config) Normalize() {
 	c.ProxyURL = strings.TrimSpace(c.ProxyURL)
 	c.LogPath = strings.TrimSpace(c.LogPath)
 	c.DataDir = strings.TrimSpace(c.DataDir)
+	c.SaveImagesDir = strings.TrimSpace(c.SaveImagesDir)
 	if strings.TrimSpace(c.Fingerprint) == "" {
 		c.Fingerprint = "chrome"
 	}

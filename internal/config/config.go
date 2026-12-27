@@ -42,6 +42,8 @@ type LocalProxyConfig struct {
 	MirrorJSCookies *bool    `json:"mirrorJSCookies,omitempty"`
 	Fingerprint     string   `json:"fingerprint,omitempty"`
 	LogPath         string   `json:"logPath,omitempty"`
+	SaveImages      *bool    `json:"saveImages,omitempty"`
+	SaveImagesDir   string   `json:"saveImagesDir,omitempty"`
 	Sites           []string `json:"sites,omitempty"`
 }
 
