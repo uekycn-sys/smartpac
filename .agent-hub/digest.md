@@ -1,5 +1,5 @@
 ---
-digest_commit: e676af5
+digest_commit: 1138d96
 project: smartpac
 ---
 
@@ -7,7 +7,7 @@ project: smartpac
 
 ## 1. 系统心智模型与主链路
 
-`smartpac` 是零配置、跨平台（Windows/macOS/Linux，`CGO_ENABLED=0`）的 Go 代理客户端，集成 **VLESS / Hysteria2 出站**、**本地多协议入站**、**自学习 SmartPAC 内核与 Web 控制台**、以及 **Cloudflare 优选 IP（含 Google 代理实测与 Gemini 地区检测）**。
+`smartpac` 是零配置、跨平台（Windows/macOS/Linux，`CGO_ENABLED=0`，Go `1.27.5`）的 Go 代理客户端，集成 **VLESS / Hysteria2 出站**、**本地多协议入站**、**自学习 SmartPAC 内核与 Web 控制台**、**Cloudflare 优选 IP（含 Google 代理实测与 Gemini 地区检测）**、以及 **可插拔进程内 LocalProxy 插件**。
 
 ### 端到端数据流
 1. **启动与装配（`cmd/smartpac/main.go`）**：解析命令行与默认 `config.json`（免配置自动落盘）→ 初始化 `cfip.Manager` 并注入 `vless.SetCFIPResolver` → 初始化 `outbound.Manager`（绑定 `DialWithCFIP`、`CFIPProvider`、后台 `StartAutoSelect`）→ 并行启动本地三组服务：
@@ -33,7 +33,7 @@ project: smartpac
 | :--- | :--- | :--- | :--- |
 | `cmd/smartpac/main.go` | CLI 解析、零配置引导、日志初始化、组装启动所有服务与信号退出 | `main`, `version` | 依赖 `config`/`cfip`/`outbound`/`inbound/*`/`smartpac`/`autostart`/`sysproxy`；空白导入注册 `direct`/`vless`/`hysteria2` |
 | `cmd/smartpac/browser_{windows,other}.go` | 跨平台自动打开 Web 控制台 | `openBrowser`（包内） | 被 `cmd/smartpac/main.go` 调用 |
-| `internal/config/config.go` | 配置结构体、默认值、环境变量覆盖、零配置路径解析、原子保存 | `Config`, `CFOptimizeConfig`, `AutoSelectConfig`, `Default`, `Load`, `LoadOrDefault`, `ResolveDefaultConfigPath`, `(*Config).Save`, `SplitHostPortOrDefault` | 被 `cmd/smartpac`、`smartpac.Service` 使用 |
+| `internal/config/config.go` | 配置结构体、默认值、环境变量覆盖、零配置路径解析、原子保存 | `Config`, `CFOptimizeConfig`, `AutoSelectConfig`, `LocalProxyConfig`, `Default`, `Load`, `LoadOrDefault`, `ResolveDefaultConfigPath`, `(*Config).Save`, `SplitHostPortOrDefault` | 被 `cmd/smartpac`、`smartpac.Service` 使用 |
 | `internal/inbound/inbound.go` | 入站接口、`PeekConn` 嗅探缓冲、`sync.Pool` 双向 `Relay` | `DialFunc`, `Inbound`, `PeekConn`, `NewPeekConn`, `Relay` | 被 `httpproxy`/`httpsproxy`/`socks5`/`mixed`/`smartpac` 依赖 |
 | `internal/inbound/mixed/mixed.go` | 单端口首字节嗅探（`0x05`→SOCKS5，其余→HTTP/CONNECT） | `Server`, `New`, `(*Server).Start`, `Close`, `CloseIdleConnections` | 依赖 `inbound`/`socks5`/`httpproxy`；被 `main.go` 与 `smartpac.Service` 使用 |
 | `internal/inbound/httpproxy/httpproxy.go` | HTTP 代理、HTTPS `CONNECT` 隧道、Basic 认证 | `Auth`, `Handler`, `NewHandler`, `(*Handler).ServeHTTP`, `Close` | 依赖 `inbound`；被 `mixed`/`httpsproxy`/`smartpac` 使用 |
@@ -56,7 +56,10 @@ project: smartpac
 | `internal/smartpac/fallback_conn.go` | 443 端口直连 TLS ClientHello 缓冲与握手失败透明回放至上游 | `tlsFallbackConn`, `newTLSFallbackConn`（包内） | 被 `service.go` 的 `DialRouting` 调用 |
 | `internal/smartpac/store.go` | `.smart-pac-data.json` 读写、v1→v2 Exact-Host 迁移、原子写文件 | `CurrentSchemaVersion`, `DomainEntry`, `StoreStats`, `Store`, `LoadStore`, `AtomicWriteFile` | 被 `service.go`/`main.go` 使用 |
 | `internal/smartpac/compiler.go` | 编译极简 ES5 Fail-Open `1180.pac.txt` | `PACOptions`, `BuildPACContent` | 依赖 `rules.go`/`store.go`；被 `service.go`/`main.go` 调用 |
-| `internal/smartpac/dashboard.html` | 单文件暗色 Web 控制台（节点管理、CF 优选表、分流规则、系统配置） | `//go:embed dashboard.html` | 嵌入 `service.go`，对接 `/api/*` |
+| `internal/localproxy/service.go` | 可插拔 LocalProxy 进程内门面、启停、站点/Cookie 管理、出口热切 | `Service`, `Config`, `Site`, `State`, `New`, `Start`, `Stop`, `AddSite`, `RemoveSite`, `ImportCookies`, `ResetCookies`, `SetEgressMode`, `Configure` | 仅单向依赖 `internal/localproxy/*`，被 `smartpac.Service` 调用 |
+| `internal/localproxy/proxy/{transport,handler}.go` | 出口隔离与 `direct`/`proxy` 热切、HTTP/WebSocket 反向代理与 `/__localproxy__/*` 端点 | `Handler`, `New`, `SetEgress`, `ValidateEgress`, `BuildClient`, `BuildTLSConfig` | 依赖 `audit`/`config`/`cookiejar`/`domainmap`/`rewrite` |
+| `internal/localproxy/{audit,config,domainmap,cookiejar,rewrite}/*` | 审计日志、插件配置、域名映射与校验、Cookie 注入/导入/镜像、HTML/CSS/JS 重写与 `hook.js` | `audit.Logger`, `domainmap.SiteEntry`, `ValidateTargetOrigin`, `cookiejar.Manager`, `rewrite.HookJS` | 被 `localproxy.Service` 与 `localproxy/proxy` 使用 |
+| `internal/smartpac/dashboard.html` | 单文件暗色 Web 控制台（节点管理、CF 优选表、分流规则、系统配置、LocalProxy 插件） | `//go:embed dashboard.html` | 嵌入 `service.go`，对接 `/api/*` 与 `/api/localproxy/*` |
 | `internal/autostart/autostart*.go` | 跨平台静默开机启动（Win HKCU Run+清理旧计划任务 / macOS LaunchAgent / Linux XDG） | `Status`, `Manager`, `New`, `(*Manager).Status`, `SetEnabled` | 依赖 `golang.org/x/sys/windows/registry`（Win）；被 `main.go`/`service.go` 使用 |
 | `internal/sysproxy/sysproxy*.go` | 系统 PAC 代理开关（Win 写 `AutoConfigURL` 并通知 WinINet；其余平台返回只读提示） | `Status`, `Manager`, `New`, `(*Manager).Status`, `SetEnabled` | 依赖 `wininet.dll` + 注册表（Win）；被 `main.go`/`service.go` 使用 |
 | `build.ps1` / `Makefile` / `restart.ps1` / `.github/workflows/release.yml` | 6 目标跨平台静态编译、Windows 一键重启脚本、CI 测试与自动打 tag 发布 | — | 构建 `./cmd/smartpac` 输出至 `dist/` |
@@ -88,6 +91,9 @@ project: smartpac
   - `1180.pac.txt` 必须严格遵守 ES5 语法且禁止任何 DNS 阻塞函数；路由学习强制使用 Exact-Host（v2）防止同根域不同子域（如 `googleapis.com`）互相污染；存储上限 2000 条 LRU（永不淘汰 `Locked`/探测中条目）。
   - `config.json`、`*.pac.txt`、`.smart-pac-data.json`、`.cf-optimal-ips.json` 均在 `.gitignore` 中，严禁提交真实节点 URI。
   - **已知脚本注意点**：`restart.ps1` 的 `Get-HealthURL` 读取的是 `$cfg.pac_listen`，而 `config.go` JSON 字段为驼峰 `pacListen`（修改端口或改脚本时需留意同步）。
+- **LocalProxy 进程内插件红线**：
+  - `internal/localproxy` 严禁反向 import `smartpac` 其他内部包；数据和日志锚定显式 `DataDir`；仅通过 Web 控制台 `/api/localproxy/*`（含 `Content-Type: application/json` 与同源 `Origin` 校验）管理，不暴露 `/__open`、扩展、根 CA 或 `/__localproxy__/reset-cookies`，Cookie 导入响应严禁回显明文值。
+  - `http`/`https` `proxyURL` 模式下 `Transport.DialContext` 必须使用 `directDialer.DialContext`（避免二次 `CONNECT`），仅 WebSocket 走 `dialHTTPProxy`；热切仅调用旧 `Transport.CloseIdleConnections()`。
 - **CodePatch 与脚本编辑规范**：
   - 编辑含大量 `$` 的 `.ps1`/`.sh` 文件时使用 `[escape-dollar]` 并将字面 `$` 写作 `@@DOLLAR@@` 防 LaTeX 误解析；含三反引号文件外层必须用 `~~~~` 包裹；Windows 路径与注册表键名注意大小写无关比较（`strings.EqualFold`）。
 
