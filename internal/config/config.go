@@ -198,73 +198,19 @@ func LoadOrDefault(path string) (*Config, bool, error) {
 }
 
 // ResolveDefaultConfigPath chooses the config file path and working directory for startup.
-// When no explicit -c flag is provided, it supports zero-config startup by selecting an existing
-// config.json or a writable default location next to the executable (or in UserConfigDir).
+// When no explicit -c flag is provided, it stores config and runtime data in the OS user config
+// directory (Windows: %AppData%\smartpac, macOS: ~/Library/Application Support/smartpac,
+// Linux: $XDG_CONFIG_HOME/smartpac).
 func ResolveDefaultConfigPath(explicitPath string) (cfgPath string, workDir string, explicit bool) {
 	if strings.TrimSpace(explicitPath) != "" {
 		return explicitPath, "", true
 	}
 
-	if _, err := os.Stat("config.json"); err == nil {
-		return "config.json", "", false
-	}
-
-	var exeDir string
-	if exePath, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exePath)
-		if !isGoRunTempDir(dir) {
-			exeDir = dir
-		}
-	}
-
-	if exeDir != "" {
-		candidate := filepath.Join(exeDir, "config.json")
-		if _, err := os.Stat(candidate); err == nil {
-			return candidate, exeDir, false
-		}
-	}
-
-	var userAppDir string
 	if udir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(udir) != "" {
-		userAppDir = filepath.Join(udir, "smartpac")
-		candidate := filepath.Join(userAppDir, "config.json")
-		if _, err := os.Stat(candidate); err == nil {
-			return candidate, userAppDir, false
-		}
-	}
-
-	if exeDir != "" && isDirWritable(exeDir) {
-		return filepath.Join(exeDir, "config.json"), exeDir, false
-	}
-	if userAppDir != "" {
+		userAppDir := filepath.Join(udir, "smartpac")
 		return filepath.Join(userAppDir, "config.json"), userAppDir, false
 	}
 	return "config.json", "", false
-}
-
-func isGoRunTempDir(dir string) bool {
-	tmp := filepath.Clean(os.TempDir())
-	clean := filepath.Clean(dir)
-	if tmp == "" || tmp == "." {
-		return false
-	}
-	rel, err := filepath.Rel(tmp, clean)
-	if err != nil {
-		return false
-	}
-	inTmp := rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
-	return inTmp && strings.Contains(strings.ToLower(clean), "go-build")
-}
-
-func isDirWritable(dir string) bool {
-	f, err := os.CreateTemp(dir, ".smartpac-write-test-*")
-	if err != nil {
-		return false
-	}
-	name := f.Name()
-	_ = f.Close()
-	_ = os.Remove(name)
-	return true
 }
 
 // Save writes the configuration to path atomically.

@@ -125,3 +125,29 @@ func TestLegacyConfigAndEnvCompatibility(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveDefaultConfigPath(t *testing.T) {
+	t.Run("explicit path is preserved", func(t *testing.T) {
+		cfgPath, workDir, explicit := ResolveDefaultConfigPath("/tmp/custom/config.json")
+		if !explicit || cfgPath != "/tmp/custom/config.json" || workDir != "" {
+			t.Fatalf("unexpected explicit result: cfgPath=%q workDir=%q explicit=%v", cfgPath, workDir, explicit)
+		}
+	})
+
+	t.Run("empty path resolves to UserConfigDir/smartpac", func(t *testing.T) {
+		udir, err := os.UserConfigDir()
+		if err != nil || udir == "" {
+			t.Skip("os.UserConfigDir unavailable in test env")
+		}
+		wantDir := filepath.Join(udir, "smartpac")
+		wantCfg := filepath.Join(wantDir, "config.json")
+
+		cfgPath, workDir, explicit := ResolveDefaultConfigPath("")
+		if explicit {
+			t.Fatalf("expected explicit=false")
+		}
+		if workDir != wantDir || cfgPath != wantCfg {
+			t.Fatalf("got cfgPath=%q workDir=%q, want %q / %q", cfgPath, workDir, wantCfg, wantDir)
+		}
+	})
+}
