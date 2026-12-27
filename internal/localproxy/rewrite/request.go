@@ -46,7 +46,11 @@ func PrepareUpstreamRequest(in *http.Request, upstream *url.URL, reg *domainmap.
 	out.Header.Del("If-None-Match")
 	out.Header.Del("If-Modified-Since")
 
-	// Preserve browser Accept-Encoding header verbatim to avoid revealing proxy rewrites.
+	// Restrict Accept-Encoding to codecs ReadBody/CanDecodeEncoding can decode
+	// so upstream br/zstd responses do not bypass HTML/CSS/JS rewriting and hook.js injection.
+	if ae := in.Header.Get("Accept-Encoding"); ae != "" {
+		out.Header.Set("Accept-Encoding", "gzip, deflate")
+	}
 
 	var refererUpstream *url.URL
 	if ref := in.Header.Get("Referer"); ref != "" {
